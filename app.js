@@ -2605,7 +2605,7 @@ function settingsHTML(d) {
           <div class="settings-inline">
             <div>
               <div class="settings-label">配色风格</div>
-              <select id="set-style" class="settings-select">${styles}</select>
+              <select id="set-style" class="settings-select" aria-label="配色风格">${styles}</select>
             </div>
             <div>
               <div class="settings-label">对比度</div>

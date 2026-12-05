@@ -275,10 +275,13 @@ export function openMenu({ x = 0, y = 0, anchor, items = [], align = 'left' } = 
   }
   root.append(menu);
 
-  const rect = anchor?.getBoundingClientRect();
+  // anchor is either an Element or a {x, y} point (context menu at the pointer).
+  const rect = typeof anchor?.getBoundingClientRect === 'function' ? anchor.getBoundingClientRect() : null;
   if (rect) {
     x = align === 'right' ? rect.right : rect.left;
     y = rect.bottom + 6;
+  } else if (anchor && Number.isFinite(anchor.x) && Number.isFinite(anchor.y)) {
+    x = anchor.x; y = anchor.y;
   }
   requestAnimationFrame(() => {
     const box = menu.getBoundingClientRect();
