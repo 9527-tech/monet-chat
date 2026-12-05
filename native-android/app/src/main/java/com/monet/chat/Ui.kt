@@ -551,6 +551,7 @@ private fun ChatPane(s: AppUiState, chat: Chat, vm: AppViewModel, modifier: Modi
                             Text(
                                 when {
                                     s.typingName != null && s.activeId == chat.id -> "${s.typingName} 正在输入…"
+                                    chat.type == "group" -> "群聊 · ${chat.members.size} 人 · 端到端加密"
                                     chat.online -> "在线"
                                     chat.type == "system" -> "本机"
                                     else -> "离线 · 上线后自动送达"
@@ -1282,6 +1283,26 @@ private fun InviteOverlay(vm: AppViewModel, s: AppUiState) {
                     }
                 }
                 TextButton(onClick = { vm.closeInvite() }, modifier = Modifier.padding(top = 8.dp)) { Text("完成") }
+                var groupName by remember { mutableStateOf("") }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "创建群聊（最多 12 人）",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                OutlinedTextField(
+                    groupName, { groupName = it }, singleLine = true,
+                    label = { Text("群名称") },
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
+                )
+                Button(
+                    onClick = { vm.createGroup(groupName) },
+                    enabled = !s.inviteBusy,
+                    modifier = Modifier.padding(top = 8.dp)
+                ) {
+                    Icon(Icons.Rounded.Group, null, modifier = Modifier.size(18.dp))
+                    Text("  创建群聊")
+                }
             }
         }
     }

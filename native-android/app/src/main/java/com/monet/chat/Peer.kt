@@ -117,6 +117,15 @@ class PeerManager(
 
     fun link(peerId: String): PeerLink? = links[peerId]
 
+    /** Leave a room locally and tell the server; links that share no other room are dropped. */
+    fun leaveRoom(code: String) {
+        runCatching { signal.leaveRoom(code) }
+        rooms.remove(code)
+        val drop = links.values.filter { it.rooms.remove(code) && it.rooms.isEmpty() }
+        drop.forEach { it.close() }
+        links.keys.removeAll(drop.map { it.peerId }.toSet())
+    }
+
     /**
      * Pick the peer to send to for a chat. Web 1.x clients get a fresh identity per browser profile,
      * so a dm room's stored peerId can go stale; fall back to any ready link that shares the room.
@@ -126,6 +135,13 @@ class PeerManager(
         if (room.isNullOrBlank()) return null
         return links.values.firstOrNull { it.ready && it.rooms.contains(room) }?.peerId
     }
+
+    /** Ready peers in a room — group chats fan out to all of them. */
+    fun peersInRoom(room: String): List<String> =
+        links.values.filter { it.ready && it.rooms.contains(room) }.map { it.peerId }
+
+    fun nameOf(peerId: String): String? =
+        links[peerId]?.verifiedProfile?.optString("name")?.ifBlank { null }
 
     fun isReady(peerId: String): Boolean = links[peerId]?.ready == true
 
@@ -160,7 +176,8 @@ class PeerManager(
         bytes: ByteArray,
         width: Int,
         height: Int,
-        msgId: String = java.util.UUID.randomUUID().toString()
+        msgId: String = java.util.UUID.randomUUID().toString(),
+        chatType: String = "dm"
     ): String? {
         val link = links[peerId] ?: return null
         if (!link.fileReady) return null
@@ -186,7 +203,7 @@ class PeerManager(
             put("t", "msg")
             put("msg", msg)
             put("room", room)
-            put("chatType", "dm")
+            put("chatType", chatType)
         })
         link.sendFile(
             JSONObject().apply {
@@ -195,7 +212,7 @@ class PeerManager(
                 put("msgId", msgId)
                 put("chatId", "dm:$peerId")
                 put("room", room)
-                put("chatType", "dm")
+                put("chatType", chatType)
                 put("name", name)
                 put("size", bytes.size)
                 put("mime", mime)
@@ -224,7 +241,8 @@ class PeerManager(
         bytes: ByteArray,
         msgId: String = java.util.UUID.randomUUID().toString(),
         requiresAccept: Boolean = false,
-        note: String? = null
+        note: String? = null,
+        chatType: String = "dm"
     ): String? {
         val link = links[peerId] ?: return null
         val ts = System.currentTimeMillis()
@@ -242,7 +260,7 @@ class PeerManager(
             put("msgId", msgId)
             put("chatId", "dm:$peerId")
             put("room", room)
-            put("chatType", "dm")
+            put("chatType", chatType)
             put("name", name)
             put("size", bytes.size)
             put("mime", mime)
@@ -269,7 +287,7 @@ class PeerManager(
                 put("meta", meta)
             })
             put("room", room)
-            put("chatType", "dm")
+            put("chatType", chatType)
         })
         if (requiresAccept) {
             link.holdOutgoing(msgId, start, bytes)
@@ -287,7 +305,8 @@ class PeerManager(
         name: String,
         mime: String,
         bytes: ByteArray,
-        durationSec: Int
+        durationSec: Int,
+        chatType: String = "dm"
     ): Boolean {
         val link = links[peerId] ?: return false
         if (!link.fileReady) return false
@@ -311,7 +330,7 @@ class PeerManager(
                 put("meta", meta)
             })
             put("room", room)
-            put("chatType", "dm")
+            put("chatType", chatType)
         })
         val ok = link.ready
         link.sendFile(
@@ -321,7 +340,7 @@ class PeerManager(
                 put("msgId", msgId)
                 put("chatId", "dm:$peerId")
                 put("room", room)
-                put("chatType", "dm")
+                put("chatType", chatType)
                 put("name", name)
                 put("size", bytes.size)
                 put("mime", mime)
@@ -362,7 +381,8 @@ class PeerManager(
         room: String,
         text: String,
         msgId: String = java.util.UUID.randomUUID().toString(),
-        reply: JSONObject? = null
+        reply: JSONObject? = null,
+        chatType: String = "dm"
     ): Boolean {
         val msg = JSONObject().apply {
             put("id", msgId)
@@ -377,7 +397,7 @@ class PeerManager(
             put("t", "msg")
             put("msg", msg)
             put("room", room)
-            put("chatType", "dm")
+            put("chatType", chatType)
         }
         val link = links[peerId] ?: return false
         link.sendJson(payload)

@@ -189,6 +189,9 @@ class AppViewModel @Inject constructor(
 
     fun openChat(id: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            // Group member lists are rebuilt from live links every time the chat opens.
+            val groupRoom = db.chat(id)?.takeIf { it.type == "group" }?.room
+            if (groupRoom != null) groupChatId(groupRoom)
             db.markerRead(id)
             var messages = db.messages(id)
             if (messages.isEmpty() && id.startsWith("dm:") && db.chat(id)?.peerId != null) {
@@ -408,9 +411,16 @@ class AppViewModel @Inject constructor(
                     .put("preview", quotePreview(it))
                     .put("text", quotePreview(it))
             }
-            val target = chat?.let { peers?.targetPeer(it.peerId, it.room) }
-            val delivered = target?.let { peers?.sendText(it, chat.room.orEmpty(), clean, msg.id, replyJson) } ?: false
-            val stored = if (delivered || chat?.peerId == null) msg
+            val targets = targetsOf(chat)
+            var delivered = false
+            targets.forEach { t ->
+                if (peers?.sendText(
+                        t, chat?.room.orEmpty(), clean, msg.id, replyJson,
+                        chatType = chat?.type ?: "dm"
+                    ) == true
+                ) delivered = true
+            }
+            val stored = if (delivered || (chat != null && chat.type != "group" && chat.peerId == null)) msg
             else msg.copy(status = "queued")
             db.insertMessage(stored)
             val messages = db.messages(chatId)
@@ -557,18 +567,18 @@ class AppViewModel @Inject constructor(
             // because inline rendering of that size would stall the chat.
             val oversized = bytes.size > 8 * 1024 * 1024
             if (oversized) {
-                val target = peers?.targetPeer(chat.peerId, chat.room)
                 val card = FileCard("photo.$ext", bytes.size.toLong(), mime, "file", path = file.absolutePath).encode()
                 val msg = Message(
                     id = id, chatId = chatId, ts = System.currentTimeMillis(), fromMe = true,
                     type = "file", text = card, sender = state.identity?.name.orEmpty()
                 )
-                val sent = if (target != null && peers != null) {
+                val sent = targetsOf(chat).any { t ->
                     peers?.sendFile(
-                        target, chat.room.orEmpty(), "photo.$ext", mime, bytes, id,
-                        requiresAccept = true, note = "图片超过 8MB，已按文件发送"
+                        t, chat.room.orEmpty(), "photo.$ext", mime, bytes, id,
+                        requiresAccept = true, note = "图片超过 8MB，已按文件发送",
+                        chatType = chat.type
                     ) != null
-                } else false
+                }
                 db.insertMessage(if (sent) msg.copy(status = "waiting") else msg.copy(status = "queued"))
                 val messages = db.messages(chatId)
                 withContext(Dispatchers.Main) {
@@ -587,13 +597,13 @@ class AppViewModel @Inject constructor(
                 text = file.absolutePath,
                 sender = state.identity?.name.orEmpty()
             )
-            val target = peers?.targetPeer(chat.peerId, chat.room)
-            val sent = if (target != null && peers != null) {
+            val sent = targetsOf(chat).any { t ->
                 peers?.sendImage(
-                    target, chat.room.orEmpty(), "photo.$ext", mime, bytes,
-                    maxOf(1, opts.outWidth), maxOf(1, opts.outHeight)
+                    t, chat.room.orEmpty(), "photo.$ext", mime, bytes,
+                    maxOf(1, opts.outWidth), maxOf(1, opts.outHeight),
+                    chatType = chat.type
                 ) != null
-            } else false
+            }
             db.insertMessage(if (sent) msg else msg.copy(status = "queued"))
             val messages = db.messages(chatId)
             withContext(Dispatchers.Main) {
@@ -620,10 +630,9 @@ class AppViewModel @Inject constructor(
                 text = FileCard(name, bytes.size.toLong(), mime, "file", file.absolutePath).encode(),
                 sender = state.identity?.name.orEmpty()
             )
-            val peerId = peers?.targetPeer(chat.peerId, chat.room)
-            val sent = if (peerId != null && peers != null) {
-                peers?.sendFile(peerId, chat.room.orEmpty(), name, mime, bytes) != null
-            } else false
+            val sent = targetsOf(chat).any { t ->
+                peers?.sendFile(t, chat.room.orEmpty(), name, mime, bytes, chatType = chat.type) != null
+            }
             db.insertMessage(if (sent) msg else msg.copy(status = "queued"))
             val messages = db.messages(chatId)
             withContext(Dispatchers.Main) {
@@ -657,12 +666,12 @@ class AppViewModel @Inject constructor(
                 text = FileCard(display, bytes.size.toLong(), mime, "file", file.absolutePath).encode(),
                 sender = state.identity?.name.orEmpty()
             )
-            val peerId = peers?.targetPeer(chat.peerId, chat.room)
-            val sent = if (peerId != null && peers != null) {
+            val sent = targetsOf(chat).any { t ->
                 peers?.sendFile(
-                    peerId, chat.room.orEmpty(), display, mime, bytes, id, requiresAccept = true
+                    t, chat.room.orEmpty(), display, mime, bytes, id, requiresAccept = true,
+                    chatType = chat.type
                 ) != null
-            } else false
+            }
             db.insertMessage(if (sent) msg.copy(status = "waiting") else msg.copy(status = "queued"))
             val messages = db.messages(chatId)
             withContext(Dispatchers.Main) {
@@ -728,10 +737,12 @@ class AppViewModel @Inject constructor(
                 text = FileCard(name, bytes.size.toLong(), note.mime, "voice", stored.absolutePath, duration = note.durationSec).encode(),
                 sender = state.identity?.name.orEmpty()
             )
-            val peerId = peers?.targetPeer(chat.peerId, chat.room)
-            val sent = if (peerId != null && peers != null) {
-                peers?.sendVoice(peerId, chat.room.orEmpty(), id, name, note.mime, bytes, note.durationSec) == true
-            } else false
+            val sent = targetsOf(chat).any { t ->
+                peers?.sendVoice(
+                    t, chat.room.orEmpty(), id, name, note.mime, bytes, note.durationSec,
+                    chatType = chat.type
+                ) == true
+            }
             db.insertMessage(if (sent) msg else msg.copy(status = "queued"))
             val messages = db.messages(chatId)
             withContext(Dispatchers.Main) {
@@ -866,6 +877,76 @@ class AppViewModel @Inject constructor(
         state = state.copy(invite = null, inviteError = null, inviteBusy = false)
     }
 
+    /** Create a group room (server allows up to 12 members) and open it. */
+    fun createGroup(name: String) {
+        val clean = name.trim().ifBlank { "新群聊" }
+        if (state.inviteBusy) return
+        state = state.copy(inviteBusy = true)
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val base = normalizeServer(state.serverUrl)
+                val created = com.monet.chat.data.remote.ApiFactory.of(base).createRoom(
+                    com.monet.chat.data.remote.CreateRoomRequestDto(kind = "group", name = clean)
+                ).room ?: throw IllegalStateException("服务器未返回房间")
+                created.code
+            }.onSuccess { code ->
+                Log.d("MonetGroup", "created room=$code name=$clean")
+                val id = groupChatId(code)
+                db.upsertChat(
+                    (db.chat(id) ?: return@onSuccess).copy(
+                        name = clean, room = code, type = "group",
+                        lastTs = System.currentTimeMillis(), preview = "群聊已创建，分享邀请码加入"
+                    )
+                )
+                runCatching { peers?.joinRoom(code) }
+                withContext(Dispatchers.Main) {
+                    state = state.copy(
+                        inviteBusy = false, invite = null, inviteError = null, activeId = id,
+                        chats = db.chats(), messages = db.messages(id),
+                        toast = "群聊已创建：$code"
+                    )
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    state = state.copy(
+                        inviteBusy = false,
+                        toast = "创建群聊失败：${err.message ?: "网络错误"}"
+                    )
+                }
+            }
+        }
+    }
+
+    /** Leave a group room and drop it from the local list. */
+    fun leaveGroup(chat: Chat) {
+        val code = chat.room ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { peers?.leaveRoom(code) }
+            db.deleteChat(chat.id)
+            val chats = db.chats()
+            withContext(Dispatchers.Main) {
+                state = state.copy(
+                    chats = chats, infoOpen = false,
+                    activeId = if (state.activeId == chat.id) null else state.activeId,
+                    messages = if (state.activeId == chat.id) emptyList() else state.messages,
+                    toast = "已退出群聊"
+                )
+            }
+        }
+    }
+
+    fun renameGroup(chat: Chat, name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.upsertChat(chat.copy(name = clean))
+            val chats = db.chats()
+            withContext(Dispatchers.Main) {
+                state = state.copy(chats = chats, infoOpen = false, toast = "群名称已更新")
+            }
+        }
+    }
+
     fun clearToast() {
         state = state.copy(toast = null)
     }
@@ -898,6 +979,12 @@ class AppViewModel @Inject constructor(
                     viewModelScope.launch(Dispatchers.IO) {
                         ensurePeerChat(peerId, name, room)
                         rememberPeer(peerId, name)
+                        // A group member just came online: refresh the member list of that room.
+                        if (db.chats().any { it.id == "room:$room" }) {
+                            groupChatId(room)
+                            val chats = db.chats()
+                            withContext(Dispatchers.Main) { state = state.copy(chats = chats) }
+                        }
                     }
                     viewModelScope.launch(Dispatchers.IO) { resendQueued(room) }
                 },
@@ -1058,6 +1145,37 @@ class AppViewModel @Inject constructor(
         }
     }
 
+    /** Recipients for a chat: one peer for dm, every ready peer in the room for a group. */
+    private fun targetsOf(chat: Chat?): List<String> {
+        val pm = peers ?: return emptyList()
+        if (chat == null) return emptyList()
+        return if (chat.type == "group") pm.peersInRoom(chat.room.orEmpty())
+        else listOfNotNull(pm.targetPeer(chat.peerId, chat.room))
+    }
+
+    private fun groupChatId(room: String): String {
+        val id = "room:$room"
+        Log.d("MonetGroup", "group chat id=$id")
+        val existing = db.chats().firstOrNull { it.id == id }
+        val pm = peers
+        val self = state.identity?.let { Member(it.id, "${it.name}（我）") }
+        val members = (listOfNotNull(self) + pm?.peersInRoom(room).orEmpty().map {
+            Member(it, pm?.nameOf(it) ?: "群成员")
+        }).distinctBy { it.id }
+        if (existing == null) {
+            db.upsertChat(
+                Chat(
+                    id = id, type = "group", name = "群聊 $room", room = room, peerId = null,
+                    members = members
+                )
+            )
+        } else {
+            val merged = (existing.members + members).distinctBy { it.id }
+            if (merged.size != existing.members.size) db.upsertChat(existing.copy(members = merged))
+        }
+        return id
+    }
+
     private fun chatIdFor(peerId: String): String =
         db.chats().firstOrNull { it.peerId == peerId }?.id ?: "dm:$peerId"
 
@@ -1161,10 +1279,10 @@ class AppViewModel @Inject constructor(
                 .onFailure { Log.w("MonetCall", "call frame ignored from $name: ${it.message}") }
             return
         }
-        val chatId = "dm:$peerId"
+        val dmChatId = "dm:$peerId"
         if (t == "file-error" || t == "file-cancel") {
             val msgId = payload.optString("msgId")
-            val old = db.messages(chatId).firstOrNull { it.id == msgId }
+            val old = db.messages(dmChatId).firstOrNull { it.id == msgId }
             if (old != null && !old.fromMe) {
                 val card = old.fileCard() ?: FileCard("文件")
                 db.insertMessage(
@@ -1175,7 +1293,7 @@ class AppViewModel @Inject constructor(
                 )
                 viewModelScope.launch(Dispatchers.Main) {
                     state = state.copy(
-                        messages = if (state.activeId == chatId) db.messages(chatId) else state.messages,
+                        messages = if (state.activeId == dmChatId) db.messages(dmChatId) else state.messages,
                         chats = db.chats()
                     )
                 }
@@ -1185,7 +1303,15 @@ class AppViewModel @Inject constructor(
         if (handleControlFrame(peerId, name, t, payload)) return
         if (t != "msg") return
         val msg = payload.optJSONObject("msg") ?: return
-        ensurePeerChat(peerId, name, room)
+        // Group frames carry chatType "group" and fan in from any member; they belong to room:<code>.
+        val incomingGroup = payload.optString("chatType") == "group"
+        val chatId: String
+        if (incomingGroup) {
+            chatId = groupChatId(room)
+        } else {
+            ensurePeerChat(peerId, name, room)
+            chatId = "dm:$peerId"
+        }
         val meta = msg.optJSONObject("meta")
         val type = msg.optString("type", "text")
         var text = msg.optString("text")

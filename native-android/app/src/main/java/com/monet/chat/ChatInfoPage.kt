@@ -23,6 +23,8 @@ import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Logout
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsOff
@@ -35,6 +37,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -68,6 +71,9 @@ fun ChatInfoPage(
 ) {
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
+    var confirmLeave by remember { mutableStateOf(false) }
+    var renameOpen by remember { mutableStateOf(false) }
+    var renameText by remember(chat.name) { mutableStateOf(chat.name) }
     val peer = s.infoPeer
     val mediaCount = s.messages.count { it.type == "image" || it.type == "file" || it.type == "voice" }
 
@@ -93,7 +99,8 @@ fun ChatInfoPage(
                         maxLines = 1, overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        peer?.bio?.takeIf { it.isNotBlank() } ?: "P2P 直连 · 端到端加密",
+                        if (chat.type == "group") "群聊 · 端到端加密"
+                        else peer?.bio?.takeIf { it.isNotBlank() } ?: "P2P 直连 · 端到端加密",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
@@ -105,7 +112,7 @@ fun ChatInfoPage(
                         color = MaterialTheme.colorScheme.surfaceVariant
                     ) {
                         Text(
-                            if (chat.type == "group") "群聊 · ${chat.members.size} 人"
+                            if (chat.type == "group") "群聊 · ${chat.members.size} 人 · ${chat.room.orEmpty()}"
                             else if (chat.online) "在线" else "离线 · 上线后自动送达",
                             style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
@@ -175,8 +182,13 @@ fun ChatInfoPage(
             }
 
             InfoSection("数据") {
-                SettingLinkRow(Icons.Rounded.ChatBubbleOutline, "清空聊天记录") { confirmClear = true }
-                SettingLinkRow(Icons.Rounded.Delete, "删除会话", danger = true) { confirmDelete = true }
+                if (chat.type == "group") {
+                    SettingLinkRow(Icons.Rounded.Edit, "修改群名称") { renameOpen = true }
+                    SettingLinkRow(Icons.Rounded.Logout, "退出群聊", danger = true) { confirmLeave = true }
+                } else {
+                    SettingLinkRow(Icons.Rounded.ChatBubbleOutline, "清空聊天记录") { confirmClear = true }
+                    SettingLinkRow(Icons.Rounded.Delete, "删除会话", danger = true) { confirmDelete = true }
+                }
             }
             Spacer(Modifier.height(36.dp))
         }
@@ -191,6 +203,32 @@ fun ChatInfoPage(
                 TextButton(onClick = { confirmClear = false; vm.clearChatMessages(chat) }) { Text("清空") }
             },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } }
+        )
+    }
+    if (renameOpen) {
+        AlertDialog(
+            onDismissRequest = { renameOpen = false },
+            title = { Text("修改群名称") },
+            text = {
+                OutlinedTextField(renameText, { renameText = it }, singleLine = true, label = { Text("群名称") })
+            },
+            confirmButton = {
+                TextButton(onClick = { renameOpen = false; vm.renameGroup(chat, renameText) }) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { renameOpen = false }) { Text("取消") } }
+        )
+    }
+    if (confirmLeave) {
+        AlertDialog(
+            onDismissRequest = { confirmLeave = false },
+            title = { Text("退出群聊？") },
+            text = { Text("退出后将不再接收这个群的消息，需要重新加入才能恢复。") },
+            confirmButton = {
+                TextButton(onClick = { confirmLeave = false; vm.leaveGroup(chat) }) {
+                    Text("退出", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text("取消") } }
         )
     }
     if (confirmDelete) {
