@@ -189,7 +189,24 @@ const callState = async () => p.evaluate(() => {
 });
 const t0 = Date.now();
 let last = '';
+let acceptedFiles = 0;
 while (Date.now() - t0 < seconds * 1000) {
+  if (process.env.WEB_AUTO_ACCEPT) {
+    // Files and oversized images wait for 接收 in Web 1.4.3 — accept them so interop can be checked.
+    const took = await p.evaluate(() => {
+      const btns = [...document.querySelectorAll('.file-attachment button, .file-card button, .msg button')]
+        .filter(b => /接收|Accept/i.test(b.innerText || ''));
+      if (!btns.length) return 0;
+      btns.forEach(b => b.click());
+      return btns.length;
+    }).catch(() => 0);
+    if (took) {
+      acceptedFiles += took;
+      console.log('[' + Math.round((Date.now() - t0) / 1000) + 's] accepted files:', took, 'total', acceptedFiles);
+      await p.waitForTimeout(1500);
+      await p.screenshot({ path: `screenshots/web-${tag}-accepted.png` });
+    }
+  }
   if (mode === 'accept' && !accepted) {
     const acc = p.locator('#call-root [data-call-act="accept"]');
     if (await acc.count()) {

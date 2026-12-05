@@ -54,6 +54,7 @@ class ChatRepository @Inject constructor(private val db: AppDatabase) {
     fun deleteChat(chatId: String) = chats.deleteChat(chatId)
     fun setPinned(chatId: String, pinned: Boolean) = chats.setPinned(chatId, pinned)
     fun setMuted(chatId: String, muted: Boolean) = chats.setMuted(chatId, muted)
+    fun deleteMessages(chatId: String) = chats.deleteMessages(chatId)
     fun rename(chatId: String, name: String) = chats.rename(chatId, name)
     fun setMembers(chatId: String, members: List<Member>) = chats.setMembers(chatId, encodeMembers(members))
     fun setDraft(chatId: String, draft: String) = chats.setDraft(chatId, draft)
@@ -125,6 +126,7 @@ class ChatRepository @Inject constructor(private val db: AppDatabase) {
     fun observePeers() = peers.observePeers()
     fun observeFriends() = peers.observeFriends()
     fun peer(id: String) = peers.byId(id)
+    fun peerList(): List<PeerEntity> = peers.peers()
     fun upsertPeer(peer: PeerEntity) = peers.upsert(peer)
     fun setFriend(id: String, friend: Boolean) = peers.setFriend(id, friend)
 

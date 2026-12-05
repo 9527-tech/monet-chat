@@ -480,8 +480,12 @@ private fun ChatPane(s: AppUiState, chat: Chat, vm: AppViewModel, modifier: Modi
         val idx = s.messages.indexOfFirst { it.id == id }
         if (idx >= 0) listState.animateScrollToItem(idx)
     }
-    BackHandler(enabled = searching || s.activeId != null) {
-        if (searching) searching = false else vm.closeChat()
+    BackHandler(enabled = searching || s.activeId != null || s.infoOpen) {
+        when {
+            s.infoOpen -> vm.closeInfo()
+            searching -> searching = false
+            else -> vm.closeChat()
+        }
     }
     val context = LocalContext.current
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -518,6 +522,17 @@ private fun ChatPane(s: AppUiState, chat: Chat, vm: AppViewModel, modifier: Modi
         else { pendingCallKind = kind; callPermission.launch(missing.toTypedArray()) }
     }
     DisposableEffect(Unit) { onDispose { vm.releaseVoicePlayer() } }
+    if (s.infoOpen) {
+        ChatInfoPage(
+            chat = chat,
+            s = s,
+            vm = vm,
+            onClose = { vm.closeInfo() },
+            onCall = onCall,
+            onSearch = { vm.closeInfo(); searching = true }
+        )
+        return
+    }
     val lastSig = s.messages.lastOrNull()?.let { "${it.id}:${it.reactions.size}:${it.pinned}:${it.text.length}:${it.edited}" }
     LaunchedEffect(s.messages.size, chat.id, lastSig) {
         if (s.messages.isNotEmpty()) listState.animateScrollToItem(s.messages.lastIndex)
@@ -559,7 +574,7 @@ private fun ChatPane(s: AppUiState, chat: Chat, vm: AppViewModel, modifier: Modi
                         searching = !searching
                         searchQuery = ""
                     }) { Icon(if (searching) Icons.Rounded.Close else Icons.Rounded.Search, "搜索") }
-                    IconButton(onClick = { vm.openSettings() }) { Icon(Icons.Rounded.Info, "信息") }
+                    IconButton(onClick = { vm.openInfo() }) { Icon(Icons.Rounded.Info, "信息") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
             )
@@ -906,6 +921,16 @@ private fun FileBubble(msg: Message, vm: AppViewModel, subtle: Color) {
             ) {
                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 Text("正在接收…", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(start = 8.dp))
+            }
+            mine && msg.status == "waiting" -> Text(
+                "等待对方接收", style = MaterialTheme.typography.labelMedium, color = subtle,
+                modifier = Modifier.padding(top = 6.dp)
+            )
+            mine && msg.status == "downloading" -> Row(
+                Modifier.padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                Text("正在发送…", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(start = 8.dp))
             }
             card.path != null -> TextButton(
                 onClick = { vm.openFile(msg) },

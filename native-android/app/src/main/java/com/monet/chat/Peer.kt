@@ -41,6 +41,7 @@ class PeerManager(
     private val onPeerReady: (peerId: String, name: String, room: String) -> Unit,
     private val onMessage: (peerId: String, name: String, room: String, data: JSONObject) -> Unit,
     private val onFile: (peerId: String, peerName: String, file: IncomingFile, bytes: ByteArray) -> Unit,
+    private val onFileServed: (peerId: String, msgId: String) -> Unit = { _, _ -> },
     private val turnUrl: String = "",
     private val turnUser: String = "",
     private val turnPass: String = ""
@@ -210,22 +211,51 @@ class PeerManager(
         return msgId
     }
 
+    /**
+     * File payload. With [requiresAccept] the peer only receives the card and must answer
+     * `{t:'file-request'}` before any bytes move — the same manual-accept rule the web client
+     * applies to files and oversized images.
+     */
     fun sendFile(
         peerId: String,
         room: String,
         name: String,
         mime: String,
         bytes: ByteArray,
-        msgId: String = java.util.UUID.randomUUID().toString()
+        msgId: String = java.util.UUID.randomUUID().toString(),
+        requiresAccept: Boolean = false,
+        note: String? = null
     ): String? {
         val link = links[peerId] ?: return null
-        if (!link.fileReady) return null
         val ts = System.currentTimeMillis()
         val meta = JSONObject().apply {
             put("name", name)
             put("mime", mime)
             put("size", bytes.size)
             put("kind", "file")
+            if (requiresAccept) put("requiresAccept", true)
+            if (note != null) put("note", note)
+        }
+        val start = JSONObject().apply {
+            put("t", "file-start")
+            put("transferId", "${msgId.takeLast(10)}-${identity.id.take(4)}")
+            put("msgId", msgId)
+            put("chatId", "dm:$peerId")
+            put("room", room)
+            put("chatType", "dm")
+            put("name", name)
+            put("size", bytes.size)
+            put("mime", mime)
+            put("kind", "file")
+            put("ts", ts)
+            put("total", (bytes.size + FILE_CHUNK - 1) / FILE_CHUNK)
+            put("chunkSize", FILE_CHUNK)
+        }
+        if (!link.fileReady) {
+            // Channel still opening: keep the payload and flush it as soon as both channels are up,
+            // so a send right after "peer ready" is not lost.
+            link.holdOutgoing(msgId, start, bytes, autoFlush = true)
+            return msgId
         }
         link.sendJson(JSONObject().apply {
             put("t", "msg")
@@ -235,30 +265,17 @@ class PeerManager(
                 put("type", "file")
                 put("text", "")
                 put("from", identity.id)
-            put("fromName", identity.name)
+                put("fromName", identity.name)
                 put("meta", meta)
             })
             put("room", room)
             put("chatType", "dm")
         })
-        link.sendFile(
-            JSONObject().apply {
-                put("t", "file-start")
-                put("transferId", "${msgId.takeLast(10)}-${identity.id.take(4)}")
-                put("msgId", msgId)
-                put("chatId", "dm:$peerId")
-                put("room", room)
-                put("chatType", "dm")
-                put("name", name)
-                put("size", bytes.size)
-                put("mime", mime)
-                put("kind", "file")
-                put("ts", ts)
-                put("total", (bytes.size + FILE_CHUNK - 1) / FILE_CHUNK)
-                put("chunkSize", FILE_CHUNK)
-            },
-            bytes
-        )
+        if (requiresAccept) {
+            link.holdOutgoing(msgId, start, bytes)
+            return msgId
+        }
+        link.sendFile(start, bytes)
         return msgId
     }
 
@@ -337,6 +354,9 @@ class PeerManager(
         return link.ready
     }
 
+    /** Signed hello profile for [peerId], if a link has completed the handshake. */
+    fun profileOf(peerId: String): JSONObject? = links[peerId]?.verifiedProfile
+
     fun sendText(
         peerId: String,
         room: String,
@@ -366,10 +386,13 @@ class PeerManager(
 
     private fun ensureLink(peer: JSONObject, room: String): PeerLink {
         val peerId = peer.getString("id")
-        links[peerId]?.let {
-            if (it.ready) { it.rooms.add(room); return it }
-            it.close(); links.remove(peerId)
+        val existing = links[peerId]
+        if (existing != null && !existing.isClosed) {
+            // A second peer-joined (or a room rejoin) must not tear down a handshake in flight.
+            existing.addRoom(room)
+            return existing
         }
+        if (existing != null) links.remove(peerId)
         val link = PeerLink(peer, room)
         links[peerId] = link
         link.start()
@@ -394,6 +417,27 @@ class PeerManager(
         private val pendingCandidates = mutableListOf<IceCandidate>()
         private val queue = ArrayDeque<JSONObject>()
         private val incoming = HashMap<String, IncomingFile>()
+        /** Bytes kept back for peers that must tap 接收 first (msgId -> start frame + payload). */
+        private val outgoing = HashMap<String, Triple<JSONObject, ByteArray, Boolean>>()
+
+        /**
+         * Queues an outgoing transfer until the peer answers `file-request` ([autoFlush] false) or
+         * until the file channel finishes opening ([autoFlush] true).
+         */
+        fun holdOutgoing(msgId: String, start: JSONObject, bytes: ByteArray, autoFlush: Boolean = false) {
+            if (outgoing.size > 24) outgoing.remove(outgoing.keys.first())
+            outgoing[msgId] = Triple(start, bytes, autoFlush)
+        }
+
+        /** Flushes transfers that were only waiting for the file channel to open. */
+        fun flushPendingFiles() {
+            val readyIds = outgoing.filterValues { it.third }.keys.toList()
+            for (mid in readyIds) {
+                val (start, bytes, _) = outgoing.remove(mid) ?: continue
+                sendFile(start, bytes)
+                Log.d("MonetPeer", "flushed pending file msg=$mid ${bytes.size}B")
+            }
+        }
         @Volatile var ready = false
         /** True when the `monet-file` DataChannel is open — file sends are dropped otherwise. */
         val fileReady: Boolean get() = ready && fileChannel?.state() == DataChannel.State.OPEN
@@ -402,6 +446,8 @@ class PeerManager(
         private var reconnectRunnable: Runnable? = null
         private val mainHandler = Handler(Looper.getMainLooper())
         private var peerName = peer.optString("name", "对方")
+        /** Signed profile from the last verified hello — backs the profile card. */
+        @Volatile var verifiedProfile: JSONObject? = null
 
         /** Re-creates the transport after a failure while the peer is still in a known room. Keeps key/queue. */
         private fun scheduleReconnect(reason: String) {
@@ -431,6 +477,12 @@ class PeerManager(
         }
 
         private var closed = false
+
+        val isClosed: Boolean get() = closed
+
+        fun addRoom(room: String) {
+            rooms.add(room)
+        }
 
         fun start() {
             if (pc != null) return
@@ -507,6 +559,7 @@ class PeerManager(
             override fun onBufferedAmountChange(previousAmount: Long) = Unit
             override fun onStateChange() {
                 Log.d("MonetPeer", "file state=${fileChannel?.state()} peer=$peerId")
+                if (fileChannel?.state() == DataChannel.State.OPEN) mainHandler.post { flushPendingFiles() }
             }
             override fun onMessage(buffer: DataChannel.Buffer) = onFrame(buffer)
         }
@@ -592,6 +645,7 @@ class PeerManager(
                             return
                         }
                         peerName = profile.optString("name", peerName)
+                        verifiedProfile = profile
                         ready = true
                         Log.d("MonetPeer", "hello verified peer=$peerId name=$peerName")
                         if (!announced) {
@@ -599,6 +653,23 @@ class PeerManager(
                             onPeerReady(peerId, peerName, rooms.first())
                         }
                         while (queue.isNotEmpty()) sendJson(queue.removeFirst())
+                        // Anything queued while the file channel was still opening goes out now.
+                        mainHandler.post { flushPendingFiles() }
+                    } else if (obj.optString("t") == "file-request") {
+                        // Peer tapped 接收: release the bytes we kept when the card was queued.
+                        val mid = obj.optString("msgId")
+                        val held = outgoing.remove(mid)
+                        if (held != null) {
+                            Log.d("MonetPeer", "file-request served msg=$mid")
+                            sendFile(held.first, held.second)
+                            onFileServed(peerId, mid)
+                        } else {
+                            sendJson(JSONObject().apply {
+                                put("t", "file-error")
+                                put("msgId", mid)
+                                put("reason", "源文件已失效，请让对方重新发送")
+                            })
+                        }
                     } else if (obj.optString("t") == "file-cancel") {
                         incoming.remove(obj.optString("transferId"))
                         if (ready) onMessage(peerId, peerName, obj.optString("room", rooms.first()), obj)
@@ -780,6 +851,8 @@ class PeerManager(
             reconnectRunnable = null
             channel?.close()
             fileChannel?.close()
+            channel = null
+            fileChannel = null
             pc?.close()
             pc = null
         }

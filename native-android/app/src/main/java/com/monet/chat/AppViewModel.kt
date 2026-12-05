@@ -63,7 +63,11 @@ data class AppUiState(
     val typingName: String? = null,
     val highlightId: String? = null,
     val searchHits: List<SearchHit> = emptyList(),
-    val chatHits: List<Message> = emptyList()
+    val chatHits: List<Message> = emptyList(),
+    val peers: List<com.monet.chat.data.PeerEntity> = emptyList(),
+    val infoOpen: Boolean = false,
+    val infoPeer: com.monet.chat.data.PeerEntity? = null,
+    val safety: List<String> = emptyList()
 )
 
 @HiltViewModel
@@ -122,6 +126,15 @@ class AppViewModel @Inject constructor(
         viewModelScope.launch(Dispatchers.IO) {
             val identity = IdentityStore.load(app)
             db.importLegacy(app)
+            // Queued attachments whose payload was never stored locally can never be delivered.
+            db.chats().forEach { c ->
+                db.messages(c.id, 500)
+                    .filter { it.fromMe && it.status == "queued" && it.type in setOf("file", "voice") }
+                    .forEach { m ->
+                        val p = m.fileCard()?.path
+                        if (p == null || !File(p).exists()) db.setMessageStatus(m.id, "failed")
+                    }
+            }
             val server = prefs.getString("serverUrl", DEFAULT_SERVER) ?: DEFAULT_SERVER
             val turnUrl = prefs.getString("turnUrl", "") ?: ""
             val turnUser = prefs.getString("turnUser", "") ?: ""
@@ -132,6 +145,7 @@ class AppViewModel @Inject constructor(
                     ready = true,
                     identity = identity,
                     chats = db.chats(),
+                    peers = db.peerList(),
                     serverUrl = server,
                     turnUrl = turnUrl,
                     turnUser = turnUser,
@@ -200,6 +214,107 @@ class AppViewModel @Inject constructor(
 
     fun closeChat() {
         state = state.copy(activeId = null, messages = emptyList(), replyTo = null, editing = null)
+    }
+
+    /** Opens the Web 1.4.3-style info panel / profile card for the active chat. */
+    fun openInfo() {
+        val id = state.activeId ?: return
+        val chat = state.chats.firstOrNull { it.id == id } ?: return
+        val peer = chat.peerId?.let { db.peer(it) }
+        val me = state.identity?.id
+        val safety = if (chat.type == "dm" && me != null && chat.peerId != null) {
+            safetyNumber(me, chat.peerId)
+        } else emptyList()
+        state = state.copy(infoOpen = true, infoPeer = peer, safety = safety)
+    }
+
+    /** Web 1.4.3 安全号码：sha256("monet-safety-v1|" + 排序后的两个 id) 取 12 组 5 位数字。 */
+    private fun safetyNumber(a: String, b: String): List<String> {
+        val sorted = listOf(a, b).sorted().joinToString("|")
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("monet-safety-v1|$sorted".toByteArray(Charsets.UTF_8))
+        return (0 until 12).map { i ->
+            val v = (((digest[i * 2].toInt() and 255) shl 8) or (digest[i * 2 + 1].toInt() and 255)) % 100000
+            v.toString().padStart(5, '0')
+        }
+    }
+
+    fun closeInfo() {
+        state = state.copy(infoOpen = false)
+    }
+
+    fun toggleChatPin(chat: Chat) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.setPinned(chat.id, !chat.pinned)
+            val chats = db.chats()
+            withContext(Dispatchers.Main) {
+                state = state.copy(chats = chats, toast = if (chat.pinned) "已取消置顶" else "已置顶会话")
+            }
+        }
+    }
+
+    fun toggleChatMute(chat: Chat) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.setMuted(chat.id, !chat.muted)
+            val chats = db.chats()
+            withContext(Dispatchers.Main) {
+                state = state.copy(chats = chats, toast = if (chat.muted) "已开启提醒" else "已静音通知")
+            }
+        }
+    }
+
+    /** Removes the conversation and its messages from this device only. */
+    fun deleteChat(chat: Chat) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deleteChat(chat.id)
+            val chats = db.chats()
+            withContext(Dispatchers.Main) {
+                state = state.copy(
+                    chats = chats,
+                    activeId = if (state.activeId == chat.id) null else state.activeId,
+                    messages = if (state.activeId == chat.id) emptyList() else state.messages,
+                    infoOpen = false,
+                    toast = "已删除会话"
+                )
+            }
+        }
+    }
+
+    fun clearChatMessages(chat: Chat) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deleteMessages(chat.id)
+            val chats = db.chats()
+            withContext(Dispatchers.Main) {
+                state = state.copy(
+                    chats = chats,
+                    messages = if (state.activeId == chat.id) emptyList() else state.messages,
+                    toast = "已清空本机会话记录"
+                )
+            }
+        }
+    }
+
+    /** Saves (or refreshes) the signed hello profile so profile cards and the friends list have data. */
+    private fun rememberPeer(peerId: String, name: String) {
+        val profile = peers?.profileOf(peerId) ?: return
+        val old = db.peer(peerId)
+        db.upsertPeer(
+            com.monet.chat.data.PeerEntity(
+                id = peerId,
+                name = profile.optString("name", name).ifBlank { name },
+                bio = profile.optString("bio", ""),
+                ecdhPub = profile.optString("ecdhPub", ""),
+                sigPub = profile.optString("sigPub", ""),
+                sig = profile.optString("sig", ""),
+                createdAt = profile.optLong("createdAt", 0),
+                firstSeen = old?.firstSeen ?: System.currentTimeMillis(),
+                lastSeen = System.currentTimeMillis(),
+                friend = old?.friend ?: true,
+                avatar = old?.avatar
+            )
+        )
+        val list = db.peerList()
+        viewModelScope.launch(Dispatchers.Main) { state = state.copy(peers = list) }
     }
 
     /** Quote `msg` in the next outgoing text (Web 1.4.3 parity). */
@@ -433,13 +548,36 @@ class AppViewModel @Inject constructor(
             val mime = resolver.getType(uri) ?: "image/jpeg"
             val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return@launch
             if (bytes.size > 30 * 1024 * 1024) return@launch
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             val ext = when (mime) { "image/png" -> "png"; "image/webp" -> "webp"; else -> "jpg" }
             val dir = File(getApplication<Application>().filesDir, "images").apply { mkdirs() }
             val id = UUID.randomUUID().toString()
             val file = File(dir, "$id.$ext")
             file.writeBytes(bytes)
+            // Same rule as Web 1.4.3: images above 8 MB become a file the receiver must accept,
+            // because inline rendering of that size would stall the chat.
+            val oversized = bytes.size > 8 * 1024 * 1024
+            if (oversized) {
+                val target = peers?.targetPeer(chat.peerId, chat.room)
+                val card = FileCard("photo.$ext", bytes.size.toLong(), mime, "file", path = file.absolutePath).encode()
+                val msg = Message(
+                    id = id, chatId = chatId, ts = System.currentTimeMillis(), fromMe = true,
+                    type = "file", text = card, sender = state.identity?.name.orEmpty()
+                )
+                val sent = if (target != null && peers != null) {
+                    peers?.sendFile(
+                        target, chat.room.orEmpty(), "photo.$ext", mime, bytes, id,
+                        requiresAccept = true, note = "图片超过 8MB，已按文件发送"
+                    ) != null
+                } else false
+                db.insertMessage(if (sent) msg.copy(status = "waiting") else msg.copy(status = "queued"))
+                val messages = db.messages(chatId)
+                withContext(Dispatchers.Main) {
+                    state = state.copy(messages = messages, chats = db.chats(), toast = "图片超过 8MB，已按文件发送")
+                }
+                return@launch
+            }
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             val msg = Message(
                 id = id,
                 chatId = chatId,
@@ -449,10 +587,10 @@ class AppViewModel @Inject constructor(
                 text = file.absolutePath,
                 sender = state.identity?.name.orEmpty()
             )
-            val peerId = peers?.targetPeer(chat.peerId, chat.room)
-            val sent = if (peerId != null && peers != null) {
+            val target = peers?.targetPeer(chat.peerId, chat.room)
+            val sent = if (target != null && peers != null) {
                 peers?.sendImage(
-                    peerId, chat.room.orEmpty(), "photo.$ext", mime, bytes,
+                    target, chat.room.orEmpty(), "photo.$ext", mime, bytes,
                     maxOf(1, opts.outWidth), maxOf(1, opts.outHeight)
                 ) != null
             } else false
@@ -521,9 +659,11 @@ class AppViewModel @Inject constructor(
             )
             val peerId = peers?.targetPeer(chat.peerId, chat.room)
             val sent = if (peerId != null && peers != null) {
-                peers?.sendFile(peerId, chat.room.orEmpty(), display, mime, bytes) != null
+                peers?.sendFile(
+                    peerId, chat.room.orEmpty(), display, mime, bytes, id, requiresAccept = true
+                ) != null
             } else false
-            db.insertMessage(if (sent) msg else msg.copy(status = "queued"))
+            db.insertMessage(if (sent) msg.copy(status = "waiting") else msg.copy(status = "queued"))
             val messages = db.messages(chatId)
             withContext(Dispatchers.Main) {
                 state = state.copy(messages = messages, chats = db.chats())
@@ -755,7 +895,10 @@ class AppViewModel @Inject constructor(
                     viewModelScope.launch(Dispatchers.Main) {
                         state = state.copy(networkStatus = "在线 · P2P 直连")
                     }
-                    viewModelScope.launch(Dispatchers.IO) { ensurePeerChat(peerId, name, room) }
+                    viewModelScope.launch(Dispatchers.IO) {
+                        ensurePeerChat(peerId, name, room)
+                        rememberPeer(peerId, name)
+                    }
                     viewModelScope.launch(Dispatchers.IO) { resendQueued(room) }
                 },
                 onMessage = { peerId, name, room, data ->
@@ -764,6 +907,18 @@ class AppViewModel @Inject constructor(
                 onFile = { peerId, name, file, bytes ->
                     viewModelScope.launch(Dispatchers.IO) {
                         receiveFile(peerId, name, file, bytes)
+                    }
+                },
+                onFileServed = { _, msgId ->
+                    viewModelScope.launch(Dispatchers.IO) {
+                        db.message(msgId)?.let { db.setMessageStatus(it.id, "sent") }
+                        val chats = db.chats()
+                        withContext(Dispatchers.Main) {
+                            state = state.copy(
+                                chats = chats,
+                                messages = state.activeId?.let { db.messages(it) } ?: state.messages
+                            )
+                        }
                     }
                 },
                 turnUrl = turnUrl,
