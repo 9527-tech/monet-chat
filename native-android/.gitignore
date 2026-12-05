@@ -1,0 +1,16 @@
+# Gradle / build output
+.gradle/
+.kotlin/
+build/
+app/build/
+.cxx/
+# Local machine configuration
+local.properties
+.idea/
+*.iml
+# Signing secrets (keep only on the release machine)
+*.jks
+*.keystore
+app/keystore.properties
+# Local test artefacts (test server / TURN credentials)
+turn-prefs.xml
