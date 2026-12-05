@@ -267,7 +267,8 @@ public sealed class MainWindow
     private void RefreshState()
     {
         _status.SetText(_m.Status);
-        _meName.SetText(string.IsNullOrEmpty(_m.Identity.Name) ? "未设置昵称" : _m.Identity.Name);
+        var meName = _m.Identity?.Name;
+        _meName.SetText(string.IsNullOrEmpty(meName) ? "未设置昵称" : meName);
         if (_m.ActiveChat != null) { _headerName.SetText(_m.ActiveChat.Name); _headerSub.SetText(SubtitleFor(_m.ActiveChat)); }
         if (_m.Toast != _lastToast && _m.Toast.Length > 0)
         {

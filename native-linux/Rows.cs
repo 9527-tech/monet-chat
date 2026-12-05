@@ -43,7 +43,8 @@ internal static class Rows
         var outer = Gtk.Box.New(Gtk.Orientation.Horizontal, 10);
         outer.Hexpand = true;
         outer.SetMarginTop(3); outer.SetMarginBottom(3); outer.SetMarginStart(12); outer.SetMarginEnd(12);
-        var avatar = Avatar(m.FromMe ? (app.Identity.Name.Length > 0 ? app.Identity.Name[..1] : "?") : m.Sender, m.FromMe);
+        var meName = app.Identity?.Name ?? "";
+        var avatar = Avatar(m.FromMe ? (meName.Length > 0 ? meName[..1] : "?") : m.Sender, m.FromMe);
         var col = Gtk.Box.New(Gtk.Orientation.Vertical, 2);
         if (!m.FromMe && !string.IsNullOrEmpty(m.Sender)) col.Append(Dim(m.Sender));
         var bubble = Gtk.Box.New(Gtk.Orientation.Vertical, 4);
