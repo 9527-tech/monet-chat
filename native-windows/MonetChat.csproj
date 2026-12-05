@@ -25,6 +25,16 @@
     <PackageReference Include="SIPSorcery" Version="10.0.21" />
   </ItemGroup>
   <ItemGroup>
+    <!-- Tests\ is a separate project (xunit); never compile it into the app. -->
+    <Compile Remove="Tests\**" />
+    <None Remove="Tests\**" />
+    <Content Remove="Tests\**" />
+    <Page Remove="Tests\**" />
+  </ItemGroup>
+  <ItemGroup>
     <None Include="Assets\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(WindowsPackageType)' == 'MSIX'">
+    <AppxManifest Include="Package.appxmanifest" />
   </ItemGroup>
 </Project>

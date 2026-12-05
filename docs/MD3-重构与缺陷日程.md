@@ -97,7 +97,7 @@
 | N2-1 | Linux 真实桌面验收（GNOME + 非 GNOME） | 登录、加入房间、文本/文件双向 | 待做 |
 | N2-2 | Windows 来电界面（至少可接听语音） | Web → Windows 语音通话可接通 | 待做 |
 | N2-3 | Android 真机长测（后台保活、TURN 跨网、耗电） | 锁屏 10 分钟仍收到消息 | 待做 |
-| N2-4 | Windows 安装包（MSIX）与签名说明 | 安装说明明确 | 待做 |
+| N2-4 | Windows 安装包（MSIX）与签名说明 | 安装说明明确 | 部分完成 12-05：`Package.appxmanifest` + `native-windows\PACKAGING.md`（便携版/MSIX 两种交付，构建命令，自签名 vs CA 证书，信任步骤）；本机产出并签名 `MonetChat_2.0.0.0_x64.msix`（94 MB），安装未验证（自签名根证书需要一次交互确认，本机无桌面）；正式发布需购买 CA 代码签名证书 |
 | N2-5 | 三端共享协议代码抽成独立库并补单元测试 | `npm run test:native` 通过 | 部分完成 12-05：`native-windows\Tests`（xunit）用 Web 1.4.3 生成的向量（`scripts/gen-native-vectors.mjs`）验证身份签名、篡改拒绝、ECDH+HKDF 会话密钥双向一致、AES-GCM 解 Web 密文、raw/DER 签名转换，8/8 通过；Windows/Linux 已共享 `native-windows\Core`；独立类库与 Android 侧同一向量待做 |
 
 ## 三、验收命令
