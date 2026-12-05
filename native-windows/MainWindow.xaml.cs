@@ -74,7 +74,7 @@ public sealed partial class MainWindow : Window
         Title = "Monet Chat";
         try { SystemBackdrop = new Microsoft.UI.Xaml.Media.MicaBackdrop(); } catch { }
 
-        AppModel.UiDispatcher = DispatcherQueue;
+        AppModel.UiPost = a => DispatcherQueue.TryEnqueue(() => a());
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         var winId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico"));

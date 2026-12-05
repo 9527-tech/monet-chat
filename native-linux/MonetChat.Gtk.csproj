@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MonetChat</AssemblyName>
+    <RootNamespace>MonetChat.Linux</RootNamespace>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="GirCore.Gtk-4.0" Version="0.8.1" />
+    <PackageReference Include="GirCore.Adw-1" Version="0.8.1" />
+    <PackageReference Include="SIPSorcery" Version="10.0.21" />
+  </ItemGroup>
+
+  <!-- Shared protocol/core: identity, E2EE, signaling, WebRTC data channels, store, app model. -->
+  <ItemGroup>
+    <Compile Include="..\native-windows\Core\**\*.cs" Link="Core\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="style.css" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

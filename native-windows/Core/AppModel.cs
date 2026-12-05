@@ -408,7 +408,7 @@ public sealed class AppModel
         if (i > 0) { Chats.Move(i, 0); }
     }
 
-    private static string RoomCode(Chat chat) => chat.Room.StartsWith("room:") ? chat.Room[5..] : chat.Room;
+    public static string RoomCode(Chat chat) => chat.Room.StartsWith("room:") ? chat.Room[5..] : chat.Room;
     private static long Now() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private static string NewId() => Guid.NewGuid().ToString("N")[..20];
     private static string S(JsonElement e, string n, string d = "")
@@ -428,16 +428,14 @@ public sealed class AppModel
         };
     }
 
-    public static Microsoft.UI.Dispatching.DispatcherQueue? UiDispatcher;
+    /// <summary>Platform UI hook: runs an action on the UI thread. Null = run inline (caller's thread).</summary>
+    public static Action<Action>? UiPost;
 
     private void Post(Action a)
     {
-        var dq = UiDispatcher;
-        if (dq == null || dq.HasThreadAccess) { try { a(); } catch (Exception ex) { Log.Warn("ui", ex.Message); } return; }
-        dq.TryEnqueue(() =>
-        {
-            try { a(); } catch (Exception ex) { Log.Warn("ui", ex.Message); }
-        });
+        void Run() { try { a(); } catch (Exception ex) { Log.Warn("ui", ex.Message); } }
+        var post = UiPost;
+        if (post == null) Run(); else post(Run);
     }
 
     public void Shutdown()
