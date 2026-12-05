@@ -25,6 +25,14 @@ Monet Chat 的 Windows 原生实现。只与 Web 1.4.3 共享 P2P、加密与消
 - 扫码（无摄像头封装）
 - 安装包 / 签名
 
+## 协议单元测试
+
+`Tests\MonetChat.Tests.csproj`（xunit）直接编译 `Core\*.cs` 里的身份、加密、存储、信令代码，并用 Web 1.4.3 生成的固定向量做跨实现比对：
+
+- 向量生成：`node scripts/gen-native-vectors.mjs`（用 Web 的 `src/crypto.js` 生成 Alice/Bob 身份、会话密钥、密文 → `Tests\vectors.json`）
+- 运行：`npm run test:native` 或 `dotnet test native-windows/Tests/MonetChat.Tests.csproj`
+- 覆盖：Web 身份签名在本机验证通过 / 篡改被拒 / 公钥格式一致 / 双向会话密钥与 Web 一致 / 本机解开 Web 密文 / AES-GCM 篡改检测 / base64url 一致 / raw↔DER 签名转换
+
 ## 构建
 
 ```powershell

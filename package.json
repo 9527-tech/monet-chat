@@ -27,6 +27,9 @@
     "test:pwa": "node scripts/e2e-pwa.mjs",
     "test:tablet": "node scripts/e2e-tablet.mjs",
     "test:electron": "node scripts/e2e-electron.mjs",
+    "test:a11y": "node scripts/a11y-audit.mjs",
+    "test:stress": "node scripts/e2e-stress.mjs 5000",
+    "test:native": "dotnet test native-windows/Tests/MonetChat.Tests.csproj --nologo",
     "icons": "node scripts/collect-icons.mjs && node scripts/fetch-icon-font.mjs"
   },
   "keywords": [
