@@ -67,7 +67,11 @@ data class AppUiState(
     val peers: List<com.monet.chat.data.PeerEntity> = emptyList(),
     val infoOpen: Boolean = false,
     val infoPeer: com.monet.chat.data.PeerEntity? = null,
-    val safety: List<String> = emptyList()
+    val safety: List<String> = emptyList(),
+    val themeStyle: String = "tonal",
+    val darkMode: String = "system",
+    val wallpaper: String = "linen",
+    val minimal: Boolean = false
 )
 
 @HiltViewModel
@@ -153,7 +157,20 @@ class AppViewModel @Inject constructor(
                 )
             }
             val keep = prefs.getBoolean("keepAlive", true)
-            withContext(Dispatchers.Main) { state = state.copy(keepAlive = keep) }
+            val themeStyle = settings.string(com.monet.chat.data.SettingsStore.Key.THEME_STYLE).let {
+                if (it == "auto" || it.isBlank()) "tonal" else it
+            }
+            val darkMode = settings.string(com.monet.chat.data.SettingsStore.Key.DARK_MODE)
+            val wallpaper = settings.string(com.monet.chat.data.SettingsStore.Key.WALLPAPER).let {
+                if (it == "none" || it.isBlank()) "linen" else it
+            }
+            val minimal = settings.bool(com.monet.chat.data.SettingsStore.Key.MINIMAL)
+            withContext(Dispatchers.Main) {
+                state = state.copy(
+                    keepAlive = keep, themeStyle = themeStyle, darkMode = darkMode,
+                    wallpaper = wallpaper, minimal = minimal
+                )
+            }
             if (keep) KeepAliveService.start(app)
             identity?.let { launchNetwork(it, server, turnUrl, turnUser, turnPass) }
         }
@@ -244,6 +261,28 @@ class AppViewModel @Inject constructor(
 
     fun closeInfo() {
         state = state.copy(infoOpen = false)
+    }
+
+    // ---------- appearance (A-8) ----------
+
+    fun setThemeStyle(id: String) {
+        state = state.copy(themeStyle = id)
+        viewModelScope.launch(Dispatchers.IO) { settings.set(com.monet.chat.data.SettingsStore.Key.THEME_STYLE, id) }
+    }
+
+    fun setDarkMode(mode: String) {
+        state = state.copy(darkMode = mode)
+        viewModelScope.launch(Dispatchers.IO) { settings.set(com.monet.chat.data.SettingsStore.Key.DARK_MODE, mode) }
+    }
+
+    fun setWallpaper(id: String) {
+        state = state.copy(wallpaper = id)
+        viewModelScope.launch(Dispatchers.IO) { settings.set(com.monet.chat.data.SettingsStore.Key.WALLPAPER, id) }
+    }
+
+    fun setMinimal(on: Boolean) {
+        state = state.copy(minimal = on)
+        viewModelScope.launch(Dispatchers.IO) { settings.set(com.monet.chat.data.SettingsStore.Key.MINIMAL, on) }
     }
 
     fun toggleChatPin(chat: Chat) {

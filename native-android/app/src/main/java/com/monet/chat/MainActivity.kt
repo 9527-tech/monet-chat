@@ -21,9 +21,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         val initialRoom = intent?.getStringExtra("room")
         setContent {
-            MonetTheme {
-                MonetApp(initialRoom = initialRoom)
-            }
+            MonetApp(initialRoom = initialRoom)
         }
     }
 }

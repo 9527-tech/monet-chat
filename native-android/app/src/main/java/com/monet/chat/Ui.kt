@@ -32,6 +32,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -119,6 +120,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.painterResource
@@ -138,21 +140,24 @@ import java.util.Locale
 @Composable
 fun MonetApp(vm: AppViewModel = hiltViewModel(), initialRoom: String? = null) {
     val s = vm.state
-    var autoJoined by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(initialRoom, s.ready, s.identity?.id) {
-        if (!autoJoined && s.ready && s.identity != null && !initialRoom.isNullOrBlank()) {
-            autoJoined = true
-            vm.joinInvite(initialRoom)
+    val wallpaper = wallpaperById(s.wallpaper)
+    MonetTheme(darkMode = s.darkMode, seedHex = wallpaper.seed, styleId = s.themeStyle) {
+        var autoJoined by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(initialRoom, s.ready, s.identity?.id) {
+            if (!autoJoined && s.ready && s.identity != null && !initialRoom.isNullOrBlank()) {
+                autoJoined = true
+                vm.joinInvite(initialRoom)
+            }
         }
-    }
-    when {
-        !s.ready -> LoadingScreen()
-        s.identity == null -> OnboardingScreen(vm, s)
-        else -> {
-            Shell(vm, s)
-            if (s.settingsOpen) SettingsOverlay(vm, s)
-            if (s.invite != null || s.inviteBusy || s.inviteError != null) InviteOverlay(vm, s)
-            if (s.joinOpen) JoinOverlay(vm, s)
+        when {
+            !s.ready -> LoadingScreen()
+            s.identity == null -> OnboardingScreen(vm, s)
+            else -> {
+                Shell(vm, s)
+                if (s.settingsOpen) SettingsOverlay(vm, s)
+                if (s.invite != null || s.inviteBusy || s.inviteError != null) InviteOverlay(vm, s)
+                if (s.joinOpen) JoinOverlay(vm, s)
+            }
         }
     }
 }
@@ -341,29 +346,31 @@ private fun ChatListPane(s: AppUiState, vm: AppViewModel, modifier: Modifier = M
                 IconButton(onClick = { vm.openJoin() }) { Icon(Icons.Rounded.QrCode2, "加入对话") }
                 IconButton(onClick = { vm.openSettings() }) { Icon(Icons.Rounded.Settings, "设置") }
             }
-            OutlinedTextField(
-                value = query, onValueChange = { query = it },
-                placeholder = { Text("搜索会话、朋友") },
-                leadingIcon = { Icon(Icons.Rounded.Search, null) },
-                singleLine = true, shape = RoundedCornerShape(28.dp),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)
-            )
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
-                SegmentedButton(
-                    selected = !s.friendsMode,
-                    onClick = { vm.setListMode(false) },
-                    shape = SegmentedButtonDefaults.itemShape(0, 2)
-                ) { Text("会话") }
-                SegmentedButton(
-                    selected = s.friendsMode,
-                    onClick = { vm.setListMode(true) },
-                    shape = SegmentedButtonDefaults.itemShape(1, 2)
-                ) { Text("朋友") }
-            }
-            if (!s.friendsMode) {
-                Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("all" to "全部", "group" to "群聊", "unread" to "未读").forEach { (k, label) ->
-                        FilterChip(selected = filter == k, onClick = { filter = k }, label = { Text(label) })
+            if (!s.minimal) {
+                OutlinedTextField(
+                    value = query, onValueChange = { query = it },
+                    placeholder = { Text("搜索会话、朋友") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                    singleLine = true, shape = RoundedCornerShape(28.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+                    SegmentedButton(
+                        selected = !s.friendsMode,
+                        onClick = { vm.setListMode(false) },
+                        shape = SegmentedButtonDefaults.itemShape(0, 2)
+                    ) { Text("会话") }
+                    SegmentedButton(
+                        selected = s.friendsMode,
+                        onClick = { vm.setListMode(true) },
+                        shape = SegmentedButtonDefaults.itemShape(1, 2)
+                    ) { Text("朋友") }
+                }
+                if (!s.friendsMode) {
+                    Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("all" to "全部", "group" to "群聊", "unread" to "未读").forEach { (k, label) ->
+                            FilterChip(selected = filter == k, onClick = { filter = k }, label = { Text(label) })
+                        }
                     }
                 }
             }
@@ -541,7 +548,14 @@ private fun ChatPane(s: AppUiState, chat: Chat, vm: AppViewModel, modifier: Modi
         if (s.editing != null) text = s.editing.text
     }
     Surface(color = MaterialTheme.colorScheme.surface, modifier = modifier) {
-        Column(Modifier.fillMaxSize()) {
+        val wallAlpha = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) 0.30f else 0.55f
+        Column(
+            Modifier.fillMaxSize().background(
+                Brush.verticalGradient(
+                    wallpaperById(s.wallpaper).colors.map { Color(it).copy(alpha = wallAlpha) }
+                )
+            )
+        ) {
             TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1130,6 +1144,7 @@ private fun EmptyPane(modifier: Modifier = Modifier, vm: AppViewModel) {
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsOverlay(vm: AppViewModel, s: AppUiState) {
     var server by remember(s.serverUrl) { mutableStateOf(s.serverUrl) }
@@ -1165,13 +1180,84 @@ private fun SettingsOverlay(vm: AppViewModel, s: AppUiState) {
                                 Text(" 端到端加密 · 私钥仅存本机", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                             }
                         }
-                        SettingsBlock("系统取色") {
-                            Text("Material You", style = MaterialTheme.typography.titleMedium)
+                        SettingsBlock("配色") {
+                            Text("壁纸驱动", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "颜色由 Android 系统壁纸自动生成；更换壁纸后会随系统更新。",
+                                "主题色由当前壁纸的种子色 + 配色风格生成，和 Web 端的取色方式一致。",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                        SettingsBlock("外观") {
+                            Text("配色风格", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "与 Web 1.4.3 的八种风格对应，色值随壁纸种子色生成。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                Modifier.fillMaxWidth().padding(top = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                THEME_STYLES.forEach { st ->
+                                    FilterChip(
+                                        selected = s.themeStyle == st.id,
+                                        onClick = { vm.setThemeStyle(st.id) },
+                                        label = { Text(st.label) }
+                                    )
+                                }
+                            }
+                            Text("深色模式", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 14.dp))
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色").forEach { (id, label) ->
+                                    FilterChip(
+                                        selected = s.darkMode == id,
+                                        onClick = { vm.setDarkMode(id) },
+                                        label = { Text(label) }
+                                    )
+                                }
+                            }
+                            Text("聊天壁纸", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 14.dp))
+                            FlowRow(
+                                Modifier.fillMaxWidth().padding(top = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                WALLPAPERS.forEach { wp ->
+                                    val active = s.wallpaper == wp.id
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Box(
+                                            Modifier.size(56.dp)
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .background(Brush.linearGradient(wp.colors.map { Color(it) }))
+                                                .border(
+                                                    width = if (active) 3.dp else 1.dp,
+                                                    color = if (active) MaterialTheme.colorScheme.primary
+                                                    else MaterialTheme.colorScheme.outlineVariant,
+                                                    shape = RoundedCornerShape(16.dp)
+                                                )
+                                                .clickable { vm.setWallpaper(wp.id) }
+                                        )
+                                        Text(wp.name, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 4.dp))
+                                    }
+                                }
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("极简界面", style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        "会话列表只保留会话与置顶，隐藏筛选和搜索入口。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(checked = s.minimal, onCheckedChange = { vm.setMinimal(it) })
+                            }
                         }
                         SettingsBlock("信令服务器") {
                             OutlinedTextField(

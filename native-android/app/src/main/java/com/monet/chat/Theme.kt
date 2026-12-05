@@ -93,14 +93,17 @@ private val MonetTypography = Typography().let { base ->
 }
 
 @Composable
-fun MonetTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val context = LocalContext.current
-    val colors = when {
-        Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(context)
-        Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(context)
-        dark -> DarkColors
-        else -> LightColors
+fun MonetTheme(
+    darkMode: String = "system",
+    seedHex: String = "#A97C6B",
+    styleId: String = "tonal",
+    content: @Composable () -> Unit
+) {
+    val dark = when (darkMode) {
+        "dark" -> true
+        "light" -> false
+        else -> isSystemInDarkTheme()
     }
+    val colors = schemeFor(seedOf(seedHex), styleId, dark)
     MaterialTheme(colorScheme = colors, typography = MonetTypography, content = content)
 }
