@@ -1,17 +1,22 @@
 import { chromium } from 'playwright-core';
 const EDGE='C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+const BASE = process.env.BASE_URL || 'http://127.0.0.1:4176';
 const browser=await chromium.launch({executablePath:EDGE,headless:true,args:['--use-fake-ui-for-media-stream','--use-fake-device-for-media-stream','--no-sandbox']});
 const ctx=await browser.newContext({viewport:{width:1280,height:900},locale:'zh-CN',permissions:['camera','microphone']});
-const p=await ctx.newPage(); const errs=[]; p.on('console',m=>{if(m.type()==='error')errs.push(m.text())});
-p.on('response',r=>{if(r.status()===404)console.log('404',r.url())});
-await p.goto('http://127.0.0.1:4176',{waitUntil:'domcontentloaded'});
+const p=await ctx.newPage(); const errs=[]; const reqs=[]; let qrNotes=0; p.on('console',m=>{if(m.type()==='error')errs.push(m.text()); if(m.text().includes('qr decode') && qrNotes++ < 3)console.log('page:',m.text())});p.on('response',r=>{if(r.status()===404)console.log('404',r.url()); if(r.url().includes('jsqr')) reqs.push(r.url())});
+await p.goto(BASE,{waitUntil:'domcontentloaded'});
 await p.waitForSelector('#onboarding:not(.hidden)',{timeout:15000});
 await p.fill('#ob-name','扫码测试'); await p.click('#ob-create'); await p.waitForSelector('#shell:not(.hidden)',{timeout:15000});
-console.log('jsQR',await p.evaluate(()=>typeof window.jsQR));
+// P1-4: the decoder must not be part of the first load.
+console.log('jsQR at startup (expected undefined):',await p.evaluate(()=>typeof window.jsQR));
+console.log('jsqr requests before scan:',reqs.length);
 await p.click('#btn-join'); await p.waitForSelector('.scan-modal',{timeout:8000});
 console.log('scanner open',await p.locator('.scan-modal').isVisible());
 await p.setInputFiles('#qr-file','screenshots/qr-test.png');
+await p.waitForFunction(()=>typeof window.jsQR==='function',{timeout:15000}).catch(()=>{});
 await p.waitForTimeout(3000);
+console.log('typeof jsQR after scan:',await p.evaluate(()=>typeof window.jsQR));
+console.log('jsqr requests after scan:',reqs.length, reqs[0]||'');
 console.log('modal closed',await p.locator('.scan-modal').count());
 console.log('chat title',await p.textContent('#chat-title').catch(()=>''));
 console.log('toast',await p.textContent('#toast-root').catch(()=>''));

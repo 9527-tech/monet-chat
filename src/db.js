@@ -1,7 +1,7 @@
 /* Monet Chat — tiny IndexedDB layer */
 
 const DB_NAME = 'monet-chat';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let dbPromise = null;
 
@@ -26,6 +26,12 @@ export function openDB() {
         messages.createIndex('chatId', 'chatId');
         messages.createIndex('chatTs', ['chatId', 'ts']);
         messages.createIndex('ts', 'ts');
+      }
+      // Offline outbox: queued outbound payloads (+ Blobs) survive a reload.
+      if (!db.objectStoreNames.contains('outbox')) {
+        const outbox = db.createObjectStore('outbox', { keyPath: 'id' });
+        outbox.createIndex('ts', 'ts');
+        outbox.createIndex('chatId', 'chatId');
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -91,7 +97,7 @@ export const deleteChatRow = (id) => idbDelete('chats', id);
 export async function deleteChatCascade(chatId) {
   const db = await openDB();
   await new Promise((resolve, reject) => {
-    const t = db.transaction(['chats', 'messages'], 'readwrite');
+    const t = db.transaction(['chats', 'messages', 'outbox'], 'readwrite');
     t.objectStore('chats').delete(chatId);
     const idx = t.objectStore('messages').index('chatId');
     const req = idx.openKeyCursor(IDBKeyRange.only(chatId));
@@ -101,6 +107,12 @@ export async function deleteChatCascade(chatId) {
         t.objectStore('messages').delete(cur.primaryKey);
         cur.continue();
       }
+    };
+    const obIdx = t.objectStore('outbox').index('chatId');
+    const obReq = obIdx.openKeyCursor(IDBKeyRange.only(chatId));
+    obReq.onsuccess = () => {
+      const cur = obReq.result;
+      if (cur) { t.objectStore('outbox').delete(cur.primaryKey); cur.continue(); }
     };
     t.oncomplete = resolve;
     t.onerror = () => reject(t.error);
@@ -173,6 +185,13 @@ export async function getAllMessagesForExport() {
   return idbGetAll('messages');
 }
 
+/* ---------- outbox (offline queue) ---------- */
+
+export const getOutbox = () => idbGetAll('outbox');
+export const saveOutboxEntry = (entry) => idbPut('outbox', entry);
+export const deleteOutboxEntry = (id) => idbDelete('outbox', id);
+export const clearOutbox = () => idbClear('outbox');
+
 /* ---------- peers ---------- */
 
 export const getPeers = () => idbGetAll('peers');
@@ -194,8 +213,8 @@ export async function storeStats() {
 export async function wipeDatabase() {
   const db = await openDB();
   await new Promise((resolve, reject) => {
-    const t = db.transaction(['profile', 'settings', 'peers', 'chats', 'messages'], 'readwrite');
-    for (const s of ['profile', 'settings', 'peers', 'chats', 'messages']) t.objectStore(s).clear();
+    const t = db.transaction(['profile', 'settings', 'peers', 'chats', 'messages', 'outbox'], 'readwrite');
+    for (const s of ['profile', 'settings', 'peers', 'chats', 'messages', 'outbox']) t.objectStore(s).clear();
     t.oncomplete = resolve;
     t.onerror = () => reject(t.error);
   });

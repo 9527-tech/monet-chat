@@ -276,6 +276,7 @@ async function enterApp() {
   $id('shell').classList.remove('hidden');
   renderMeCard($id('me-card'), state.me);
   await loadChats();
+  await restoreOutbox();
   await loadFriends();
   await initNetwork();
   restoreActiveChat();
@@ -1182,6 +1183,46 @@ function inviteCodeFromText(text = '') {
   return match ? match[0].toUpperCase() : '';
 }
 
+// P1-4: jsQR (~230 KB) is only needed once the scanner opens; load it lazily and share the promise.
+let jsQRPromise = null;
+function ensureJsQR() {
+  if (window.jsQR) return Promise.resolve(window.jsQR);
+  if (!jsQRPromise) {
+    jsQRPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'vendor/jsqr.js';
+      s.async = true;
+      s.onload = () => (window.jsQR ? resolve(window.jsQR) : reject(new Error('jsQR missing after load')));
+      s.onerror = () => { jsQRPromise = null; reject(new Error('jsQR load failed')); };
+      document.head.appendChild(s);
+    }).catch((err) => { jsQRPromise = null; throw err; });
+  }
+  return jsQRPromise;
+}
+
+async function decodeQrImage(ctx, source, width, height) {
+  // Prefer the native detector (no download); fall back to jsQR on demand.
+  if (window.BarcodeDetector) {
+    try {
+      const found = await new window.BarcodeDetector({ formats: ['qr_code'] }).detect(source);
+      if (found?.[0]?.rawValue) return found[0].rawValue;
+    } catch {}
+  }
+  try {
+    const jsQR = await ensureJsQR();
+    const canvas = ctx.canvas;
+    canvas.width = width;
+    canvas.height = height;
+    ctx.drawImage(source, 0, 0, width, height);
+    const data = ctx.getImageData(0, 0, width, height);
+    const decoded = jsQR(data.data, width, height, { inversionAttempts: 'dontInvert' });
+    return decoded?.data || '';
+  } catch (err) {
+    console.warn('qr decode', err);
+    return '';
+  }
+}
+
 async function openScanJoin() {
   let stream = null;
   let raf = 0;
@@ -1227,23 +1268,7 @@ async function openScanJoin() {
       const video = layer.querySelector('#qr-video');
       const hint = layer.querySelector('#qr-scan-hint');
       const file = layer.querySelector('#qr-file');
-      const detect = async (source, width, height) => {
-        canvas.width = width;
-        canvas.height = height;
-        ctx.drawImage(source, 0, 0, width, height);
-        const data = ctx.getImageData(0, 0, width, height);
-        if (window.jsQR) {
-          const decoded = window.jsQR(data.data, width, height, { inversionAttempts: 'dontInvert' });
-          if (decoded?.data) return decoded.data;
-        }
-        if (window.BarcodeDetector) {
-          try {
-            const found = await new window.BarcodeDetector({ formats: ['qr_code'] }).detect(source);
-            if (found?.[0]?.rawValue) return found[0].rawValue;
-          } catch {}
-        }
-        return '';
-      };
+      const detect = async (source, width, height) => decodeQrImage(ctx, source, width, height);
       const scanFrame = async () => {
         if (stopped) return;
         if (video.readyState >= 2) {
@@ -1392,6 +1417,7 @@ async function deleteChat(chat) {
     if (chat.room && state.peer) await state.peer.leaveRoom(chat.room).catch(() => {});
     if (!isGroup && chat.peerId) await db.deletePeerRow(chat.peerId).catch(() => {});
     await db.deleteChatCascade(chat.id);
+    for (const [id, entry] of [...state.outbox.entries()]) if (entry.msg?.chatId === chat.id) state.outbox.delete(id);
   } catch (err) {
     toast(err.message || '删除失败', { type: 'error' });
   }
@@ -3685,12 +3711,42 @@ function sendToChat(chat, payload) {
 }
 
 function addToOutbox(msg, payload, targets, blob = null) {
-  state.outbox.set(msg.id, { msg, payload, targets: new Set(targets), blob, ts: Date.now() });
+  const entry = { msg, payload, targets: new Set(targets), blob, ts: Date.now() };
+  state.outbox.set(msg.id, entry);
+  // P0-3: persist so a closed/reloaded page still flushes the queue when the peer returns.
+  persistOutboxEntry(entry).catch((err) => console.warn('outbox persist', err));
+}
+
+function persistOutboxEntry(entry) {
+  const targets = [...entry.targets];
+  if (!targets.length) return db.deleteOutboxEntry(entry.msg.id);
+  return db.saveOutboxEntry({
+    id: entry.msg.id, chatId: entry.msg.chatId, ts: entry.ts, targets,
+    payload: entry.payload, blob: entry.blob, msg: entry.msg,
+  });
+}
+
+async function restoreOutbox() {
+  try {
+    const rows = (await db.getOutbox()) || [];
+    for (const row of rows) {
+      if (!row?.payload || !row.msg?.id) continue;
+      const targets = new Set(Array.isArray(row.targets) ? row.targets : []);
+      if (!targets.size) { await db.deleteOutboxEntry(row.id); continue; }
+      state.outbox.set(row.msg.id, {
+        msg: findLoadedMessage(row.msg.id) || row.msg,
+        payload: row.payload, targets, blob: row.blob || null, ts: row.ts || Date.now(),
+      });
+    }
+    if (state.outbox.size) console.info(`outbox restored: ${state.outbox.size} queued`);
+  } catch (err) {
+    console.warn('outbox restore', err);
+  }
 }
 
 async function resumeOutboxFor(peerId) {
   if (!state.peer || !state.me) return;
-  for (const [id, entry] of state.outbox) {
+  for (const [id, entry] of [...state.outbox.entries()]) {
     if (!entry.targets.has(peerId)) continue;
     try {
       const ok = await state.peer.send(peerId, entry.payload);
@@ -3705,9 +3761,19 @@ async function resumeOutboxFor(peerId) {
         }, entry.blob);
       }
       entry.targets.delete(peerId);
-      if (!entry.targets.size) state.outbox.delete(id);
+      if (entry.targets.size) state.outbox.set(id, entry);
+      else state.outbox.delete(id);
       const msg = findLoadedMessage(id);
-      if (msg) { msg.status = 'sent'; await saveAndRefresh(msg); }
+      const status = entry.targets.size ? 'sending' : 'sent';
+      if (msg) { msg.status = status; await saveAndRefresh(msg); }
+      else {
+        // Message not loaded in memory (other chat): fix the stored row so it does not spin forever.
+        const row = await db.getMessage(id);
+        if (row && row.status !== status) { row.status = status; await db.saveMessage(row); }
+      }
+      const current = state.outbox.get(id);
+      if (current) persistOutboxEntry(current).catch(() => {});
+      else db.deleteOutboxEntry(id).catch(() => {});
     } catch (err) {
       console.warn('outbox', err);
     }
