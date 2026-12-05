@@ -203,6 +203,36 @@ export function renderMessages(container, messages, ctx) {
   container.innerHTML = `<div class="messages-inner">${parts.join('')}</div>`;
 }
 
+// Incremental prepend used by "load older": only the new messages are built and
+// inserted at the top of the existing list, so the cost is O(page) instead of O(all).
+// `first` is the currently oldest rendered message (used for day-divider + grouping).
+// Returns the pixel height added at the top so the caller can keep the viewport anchored.
+export function prependMessages(container, older, first, ctx) {
+  let inner = container.querySelector('.messages-inner');
+  if (!inner) { renderMessages(container, older, ctx); return 0; }
+  const parts = [];
+  let lastDay = 0;
+  older.forEach((msg, i) => {
+    const day = new Date(msg.ts).setHours(0, 0, 0, 0);
+    if (day !== lastDay) {
+      parts.push(`<div class="day-divider"><span>${formatDay(msg.ts)}</span></div>`);
+      lastDay = day;
+    }
+    parts.push(messageHTML(msg, { ...ctx, prev: older[i - 1], next: older[i + 1] || first }));
+  });
+  // Avoid a duplicate day divider where the two ranges meet on the same day.
+  if (first && lastDay === new Date(first.ts).setHours(0, 0, 0, 0)) {
+    const firstDivider = inner.querySelector('.day-divider');
+    const firstMsg = inner.querySelector('.msg');
+    if (firstDivider && firstMsg && firstDivider.nextElementSibling === firstMsg) firstDivider.remove();
+  }
+  const before = container.scrollHeight;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = parts.join('');
+  inner.prepend(...tpl.content.childNodes);
+  return container.scrollHeight - before;
+}
+
 export function chatRowHTML(chat, ctx) {
   const { active, presence, typing, meId } = ctx;
   const entity = chat.type === 'dm'

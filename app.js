@@ -23,7 +23,7 @@ import {
   makeQR, qrCard, openEmojiModal, initRipple, isMobile,
 } from './src/ui.js';
 import {
-  renderChatList, renderMessages, renderSearchResults, renderTyping, renderPinned,
+  renderChatList, renderMessages, prependMessages, renderSearchResults, renderTyping, renderPinned,
   renderComposerContext, renderMeCard, renderNetworkChip, renderInfo, renderCall,
   renderIncomingCall, previewText,
 } from './src/render.js';
@@ -2520,8 +2520,15 @@ async function loadOlder() {
     if (older.length < 60) state.hasOlder.delete(chat.id);
     if (older.length) {
       const seen = new Set(msgs.map((m) => m.id));
-      state.messages.set(chat.id, [...older.filter((m) => !seen.has(m.id)), ...msgs]);
-      renderMessagesView({ preserve: true });
+      const fresh = older.filter((m) => !seen.has(m.id));
+      state.messages.set(chat.id, [...fresh, ...msgs]);
+      const box = $id('messages');
+      if (fresh.length && box) {
+        // Keep the viewport where it was: only the new page is rendered (P1-3).
+        const added = prependMessages(box, fresh, msgs[0], { meId: state.me?.id, chat, me: state.me, urlFor, now: Date.now() });
+        box.scrollTop += added;
+        updateJumpButton();
+      }
     }
   } catch (err) {
     console.warn(err);
