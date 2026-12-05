@@ -100,6 +100,40 @@
 | N2-4 | Windows 安装包（MSIX）与签名说明 | 安装说明明确 | 部分完成 12-05：`Package.appxmanifest` + `native-windows\PACKAGING.md`（便携版/MSIX 两种交付，构建命令，自签名 vs CA 证书，信任步骤）；本机产出并签名 `MonetChat_2.0.0.0_x64.msix`（94 MB），安装未验证（自签名根证书需要一次交互确认，本机无桌面）；正式发布需购买 CA 代码签名证书 |
 | N2-5 | 三端共享协议代码抽成独立库并补单元测试 | `npm run test:native` 通过 | 部分完成 12-05：`native-windows\Tests`（xunit）用 Web 1.4.3 生成的向量（`scripts/gen-native-vectors.mjs`）验证身份签名、篡改拒绝、ECDH+HKDF 会话密钥双向一致、AES-GCM 解 Web 密文、raw/DER 签名转换，8/8 通过；Windows/Linux 已共享 `native-windows\Core`；独立类库与 Android 侧同一向量待做 |
 
+## 六、Android 原生对齐 Web 1.4.3（2026-12-05 起，主任务）
+
+背景：2.0.0 原生 Android（17 个 Kotlin 文件约 5000 行，手写 SQLite，无 Navigation/Room/Coil/Hilt）功能与体验都明显低于原版 Web 1.4.3（约 8300 行 JS）。用户要求：操作内容必须完全符合原版，并使用现代官方库重做架构。v2.0.0 不再视为完成品；对齐完成后发布 v2.1。
+
+### 差距矩阵（原版有 → 原生现状）
+
+| 功能 | Web 1.4.3 | 原生 2.0.0 | 目标 |
+|---|---|---|---|
+| 文本 / 图片 / 文件 / 语音 / 1:1 音视频通话 / 扫码 / 保活 / TURN | ✅ | ✅ | 保持 |
+| 群聊（≤12 人）+ 群信息面板 + 成员管理 + 多peer 扇出 | ✅ | ❌ | A-7 |
+| 回复引用、表情反应、编辑 / 撤回 | ✅ | ❌ | A-3 |
+| 置顶 + 跳转按钮、输入中提示、已读回执 | ✅ | ❌ | A-4 |
+| 消息全文搜索（高亮、跳转） | ✅ | 只有会话列表过滤 | A-5 |
+| 主题：配色风格、壁纸、深色/浅色/跟随系统、极简模式 | ✅ | 只有 Monet 取色 | A-8 |
+| 资料卡 / 朋友列表 / 15MB 大图转文件手动接收 | ✅ | 部分 | A-6 |
+| 手机底部导航、平板双栏、消息通知 | ✅ | 只有侧栏 | A-2 |
+| 架构 | — | 单 Activity + 手写 SQLite + 单 ViewModel | A-1 |
+
+### 日程
+
+| 编号 | 工作项 | 库 / 做法 | 验收 | 日期 |
+|---|---|---|---|---|
+| A-1 | 架构重做 | Navigation Compose、Room、DataStore、Hilt、Coil 3、kotlinx-serialization 消息模型、KSP；保留已验证的协议层（Peer/Signaling/Crypto/Identity） | 全部现有场景回归通过（文本/图片/文件/语音/通话/扫码） | 已完成 12-05：Room（monet-room.db v2，旧库自动导入）+ DataStore + Hilt + 保留协议层；AppViewModel 改为 @HiltViewModel，MainActivity @AndroidEntryPoint。既有场景（文本/图片/文件/语音/通话/扫码）回归通过 |
+| A-2 | 自适应外壳 | Material 3 adaptive：手机底部导航（会话/朋友/设置）、平板双栏、M3 Expressive 组件 | 手机与平板布局与原版一致 | 进行中 12-05：会话/朋友分段、底部导航（消息/设置）、单栏布局已具备；平板双栏与 M3 Expressive 组件待做 |
+| A-3 | 回复 / 反应 / 编辑撤回 | 协议见 `docs/android-parity-protocol.md` | 与 Web 双向互通 | 已完成 12-05：回复引用、表情反应（6 种，可切换）、编辑（显示「已编辑」）、撤回（「此消息已删除」），与 Web 1.4.3 双向互通截图留证 |
+| A-4 | 置顶 / 输入中 / 已读回执 / 跳转 / 未读 | 同上 | 与 Web 双向互通 | 已完成 12-05：置顶（横幅 + 图钉 + 跳转）、输入中提示、已读回执（read 帧）、未读角标；与 Web 双向验证 |
+| A-5 | 消息全文搜索 | Room FTS 或 LIKE + 高亮跳转 | 搜索、跳转、高亮 | 已完成 12-05：会话列表全库搜索 + 会话内搜索（命中列表、点击跳转并高亮） |
+| A-6 | 资料卡 / 朋友 / 大图转文件 | hello 资料解析、Coil 缩略图 | 资料卡、15MB 图片手动接收 | 待做 |
+| A-7 | 群聊 | 多 DataChannel 扇出、群信息面板、成员列表、重命名 / 退出 | 3 端群聊互通 | 待做 |
+| A-8 | 主题与壁纸 | Material 3 主题切换 + 壁纸、深色模式、极简模式 | 与原版设置项一致 | 待做 |
+| A-9 | 通知与保活 | 前台服务 + 每条消息通知渠道 | 后台收到消息有通知 | 待做 |
+| A-10 | 扫码换 ML Kit | `com.google.mlkit:barcode-scanning` | 解码成功，MD3 页面保留 | 待做 |
+| A-11 | 发布 v2.1 | 全部场景互通截图留证后发布 | 不声称未验证功能 | 待做 |
+
 ## 三、验收命令
 
 ```powershell

@@ -13,14 +13,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 
@@ -55,15 +57,54 @@ data class AppUiState(
     val recording: Boolean = false,
     val recSeconds: Int = 0,
     val playingId: String? = null,
-    val call: CallState? = null
+    val call: CallState? = null,
+    val replyTo: Message? = null,
+    val editing: Message? = null,
+    val typingName: String? = null,
+    val highlightId: String? = null,
+    val searchHits: List<SearchHit> = emptyList(),
+    val chatHits: List<Message> = emptyList()
 )
 
-class AppViewModel(app: Application) : AndroidViewModel(app) {
-    private val db = ChatDb(app)
-    private val prefs = app.getSharedPreferences("monet_settings", Context.MODE_PRIVATE)
+@HiltViewModel
+class AppViewModel @Inject constructor(
+    app: Application,
+    private val db: com.monet.chat.data.ChatRepository,
+    private val settings: com.monet.chat.data.SettingsStore
+) : AndroidViewModel(app) {
+    private val prefs = SettingsProxy(settings)
     private var signaling: SignalingClient? = null
     private var peers: PeerManager? = null
     private var networkStarting = false
+
+    /** Minimal SharedPreferences-like facade over DataStore so existing call sites keep working during the migration. */
+    private class SettingsProxy(private val store: com.monet.chat.data.SettingsStore) {
+        private fun key(name: String): com.monet.chat.data.SettingsStore.Key = when (name) {
+            "keepAlive" -> com.monet.chat.data.SettingsStore.Key.KEEP_ALIVE
+            "serverUrl" -> com.monet.chat.data.SettingsStore.Key.SERVER_URL
+            "turnUrl" -> com.monet.chat.data.SettingsStore.Key.TURN_URL
+            "turnUser" -> com.monet.chat.data.SettingsStore.Key.TURN_USER
+            "turnPass" -> com.monet.chat.data.SettingsStore.Key.TURN_PASS
+            else -> com.monet.chat.data.SettingsStore.Key.valueOf(name.uppercase().replace(Regex("([a-z])([A-Z])"), "$1_$2"))
+        }
+        class Editor(private val store: com.monet.chat.data.SettingsStore, private val name: (String) -> com.monet.chat.data.SettingsStore.Key) {
+            private val pending = LinkedHashMap<com.monet.chat.data.SettingsStore.Key, Any>()
+            fun putString(key: String, value: String?) = apply { pending[name(key)] = value ?: "" }
+            fun putBoolean(key: String, value: Boolean) = apply { pending[name(key)] = value }
+            fun apply() {
+                pending.forEach { (k, v) ->
+                    when (v) {
+                        is Boolean -> scope.launch { store.set(k, v) }
+                        else -> scope.launch { store.set(k, v as String) }
+                    }
+                }
+            }
+            companion object { private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob()) }
+        }
+        fun getString(key: String, def: String?): String = store.string(key(key))
+        fun getBoolean(key: String, def: Boolean): Boolean = store.bool(key(key))
+        fun edit() = Editor(store) { key(it) }
+    }
 
     var state by androidx.compose.runtime.mutableStateOf(AppUiState())
         private set
@@ -80,6 +121,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         viewModelScope.launch(Dispatchers.IO) {
             val identity = IdentityStore.load(app)
+            db.importLegacy(app)
             val server = prefs.getString("serverUrl", DEFAULT_SERVER) ?: DEFAULT_SERVER
             val turnUrl = prefs.getString("turnUrl", "") ?: ""
             val turnUser = prefs.getString("turnUser", "") ?: ""
@@ -150,20 +192,86 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             val chats = db.chats()
             withContext(Dispatchers.Main) {
-                state = state.copy(activeId = id, messages = messages, chats = chats)
+                state = state.copy(activeId = id, messages = messages, chats = chats, replyTo = null, editing = null, highlightId = null)
             }
+            sendReadReceipts(id)
         }
     }
 
     fun closeChat() {
-        state = state.copy(activeId = null, messages = emptyList())
+        state = state.copy(activeId = null, messages = emptyList(), replyTo = null, editing = null)
+    }
+
+    /** Quote `msg` in the next outgoing text (Web 1.4.3 parity). */
+    fun startReply(msg: Message) {
+        state = state.copy(replyTo = msg, editing = null)
+    }
+
+    /** Edit one of our own text messages in the composer. */
+    fun startEdit(msg: Message) {
+        if (!msg.fromMe || msg.deleted || msg.type != "text") return
+        state = state.copy(editing = msg, replyTo = null)
+    }
+
+    fun cancelComposerContext() {
+        state = state.copy(replyTo = null, editing = null)
+    }
+
+    /** Message id to highlight after a "jump to pinned/reply" request. */
+    fun highlight(id: String?) {
+        state = state.copy(highlightId = id)
+    }
+
+    /** Full-text search across every chat (Web 1.4.3 search results list). */
+    fun searchAll(query: String) {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            state = state.copy(searchHits = emptyList())
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val chats = db.chats().associateBy { it.id }
+            val hits = db.searchAllMessages(q).mapNotNull { msg ->
+                chats[msg.chatId]?.let { SearchHit(it.id, it.name, msg) }
+            }
+            withContext(Dispatchers.Main) { state = state.copy(searchHits = hits) }
+        }
+    }
+
+    /** Full-text search inside the active chat. */
+    fun searchInChat(chatId: String, query: String) {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            state = state.copy(chatHits = emptyList())
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val hits = db.searchMessages(chatId, q)
+            withContext(Dispatchers.Main) { state = state.copy(chatHits = hits) }
+        }
+    }
+
+    /** Open a search hit's chat and jump to (highlight) that message. */
+    fun openSearchHit(hit: SearchHit) {
+        openChat(hit.chatId)
+        highlight(hit.message.id)
+        viewModelScope.launch(Dispatchers.Main) {
+            delay(250)
+            state = state.copy(highlightId = hit.message.id)
+        }
     }
 
     fun send(text: String) {
         val clean = text.trim()
         val chatId = state.activeId ?: return
         if (clean.isEmpty()) return
+        val editing = state.editing
+        if (editing != null) {
+            commitEdit(editing, clean)
+            return
+        }
         val chat = state.chats.firstOrNull { it.id == chatId }
+        val reply = state.replyTo
         viewModelScope.launch(Dispatchers.IO) {
             val msg = Message(
                 id = UUID.randomUUID().toString(),
@@ -172,18 +280,148 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 fromMe = true,
                 type = "text",
                 text = clean,
-                sender = state.identity?.name.orEmpty()
+                sender = state.identity?.name.orEmpty(),
+                replyToId = reply?.id,
+                replyName = reply?.let { quoteName(it) },
+                replyPreview = reply?.let { quotePreview(it) }
             )
+            val replyJson = reply?.let {
+                // Web 1.4.3 reads {id, text, fromName} (render.js replyMarkup).
+                JSONObject().put("id", it.id)
+                    .put("name", quoteName(it))
+                    .put("fromName", quoteName(it))
+                    .put("preview", quotePreview(it))
+                    .put("text", quotePreview(it))
+            }
             val target = chat?.let { peers?.targetPeer(it.peerId, it.room) }
-            val delivered = target?.let { peers?.sendText(it, chat.room.orEmpty(), clean, msg.id) } ?: false
+            val delivered = target?.let { peers?.sendText(it, chat.room.orEmpty(), clean, msg.id, replyJson) } ?: false
             val stored = if (delivered || chat?.peerId == null) msg
             else msg.copy(status = "queued")
             db.insertMessage(stored)
             val messages = db.messages(chatId)
             val chats = db.chats()
             withContext(Dispatchers.Main) {
-                state = state.copy(messages = messages, chats = chats)
+                state = state.copy(messages = messages, chats = chats, replyTo = null)
             }
+        }
+    }
+
+    private fun quoteName(m: Message): String =
+        if (m.fromMe) state.identity?.name.orEmpty() else m.sender.ifBlank { "对方" }
+
+    private fun quotePreview(m: Message): String = when {
+        m.deleted -> "此消息已删除"
+        m.type == "image" -> "[图片]"
+        m.type == "file" -> "[文件]"
+        m.type == "voice" -> "[语音]"
+        m.type == "call" -> "[通话]"
+        else -> m.text.take(90)
+    }
+
+    private fun commitEdit(msg: Message, text: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.editMessage(msg.id, text)
+            val chat = db.chat(msg.chatId)
+            chat?.let { c ->
+                val target = peers?.targetPeer(c.peerId, c.room)
+                target?.let {
+                    peers?.sendControl(it, JSONObject().put("t", "edit").put("msgId", msg.id).put("text", text))
+                }
+            }
+            val messages = db.messages(msg.chatId)
+            withContext(Dispatchers.Main) {
+                state = state.copy(messages = messages, editing = null, chats = db.chats())
+            }
+        }
+    }
+
+    fun deleteMessage(msg: Message) {
+        if (!msg.fromMe) return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.deleteMessage(msg.id)
+            val chat = db.chat(msg.chatId)
+            chat?.let { c ->
+                val target = peers?.targetPeer(c.peerId, c.room)
+                target?.let { peers?.sendControl(it, JSONObject().put("t", "delete").put("msgId", msg.id)) }
+            }
+            val messages = db.messages(msg.chatId)
+            withContext(Dispatchers.Main) {
+                state = state.copy(messages = messages, chats = db.chats())
+            }
+        }
+    }
+
+    fun toggleReaction(msg: Message, emoji: String) {
+        val me = state.identity?.id ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val had = msg.reactions[emoji]?.contains(me) == true
+            db.toggleReaction(msg.id, emoji, me)
+            val chat = db.chat(msg.chatId)
+            chat?.let { c ->
+                val target = peers?.targetPeer(c.peerId, c.room)
+                target?.let {
+                    peers?.sendControl(
+                        it,
+                        JSONObject().put("t", "reaction").put("msgId", msg.id).put("emoji", emoji)
+                            .put("op", if (had) "remove" else "add")
+                    )
+                }
+            }
+            val messages = db.messages(msg.chatId)
+            withContext(Dispatchers.Main) { state = state.copy(messages = messages) }
+        }
+    }
+
+    fun pinMessage(msg: Message) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val pinned = !msg.pinned
+            db.setPinnedMessage(msg.chatId, msg.id, pinned)
+            val chat = db.chat(msg.chatId)
+            chat?.let { c ->
+                val target = peers?.targetPeer(c.peerId, c.room)
+                target?.let {
+                    peers?.sendControl(it, JSONObject().put("t", "pin").put("msgId", msg.id).put("pinned", pinned))
+                }
+            }
+            val messages = db.messages(msg.chatId)
+            withContext(Dispatchers.Main) {
+                state = state.copy(messages = messages, chats = db.chats(), toast = if (pinned) "已置顶" else "已取消置顶")
+            }
+        }
+    }
+
+    /** Tell the peer we read their messages when opening/refreshing a chat. */
+    private fun sendReadReceipts(chatId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val chat = db.chat(chatId) ?: return@launch
+            val unread = db.messages(chatId).filter { !it.fromMe && it.status != "read" && !it.deleted }
+            if (unread.isEmpty()) return@launch
+            unread.forEach { db.setMessageStatus(it.id, "read") }
+            val target = peers?.targetPeer(chat.peerId, chat.room) ?: return@launch
+            val ids = JSONArray().apply { unread.forEach { put(it.id) } }
+            peers?.sendControl(target, JSONObject().put("t", "read").put("ids", ids))
+            val messages = db.messages(chatId)
+            withContext(Dispatchers.Main) {
+                if (state.activeId == chatId) state = state.copy(messages = messages)
+            }
+        }
+    }
+
+    private var typingJob: Job? = null
+
+    /** Debounced {t:'typing'} ping, mirroring Web 1.4.3's 3s validity window. */
+    fun notifyTyping() {
+        val chat = state.chats.firstOrNull { it.id == state.activeId } ?: return
+        if (chat.peerId == null) return
+        if (typingJob?.isActive == true) return
+        typingJob = viewModelScope.launch(Dispatchers.IO) {
+            val target = peers?.targetPeer(chat.peerId, chat.room) ?: return@launch
+            peers?.sendControl(
+                target,
+                JSONObject().put("t", "typing").put("chatId", chat.id).put("chatType", chat.type)
+                    .put("until", System.currentTimeMillis() + 3000)
+            )
+            delay(2600)
         }
     }
 
@@ -442,24 +680,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val base = normalizeServer(state.serverUrl)
-                val conn = URL("$base/api/rooms").openConnection() as HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.connectTimeout = 12000
-                conn.readTimeout = 12000
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                val name = state.identity?.name ?: "我"
-                conn.outputStream.use {
-                    it.write("{\"kind\":\"dm\",\"name\":\"$name\"}".toByteArray(Charsets.UTF_8))
+                val api = com.monet.chat.data.remote.ApiFactory.of(base)
+                val created = api.createRoom(
+                    com.monet.chat.data.remote.CreateRoomRequestDto(
+                        kind = "dm",
+                        name = state.identity?.name ?: "我"
+                    )
+                ).room ?: throw IllegalStateException("服务器未返回房间")
+                val code = created.code
+                if (!Regex("[DG]-[A-Z0-9]{4}-[A-Z0-9]{4}").matches(code)) {
+                    throw IllegalStateException("邀请码解析失败")
                 }
-                val body = if (conn.responseCode in 200..299) {
-                    conn.inputStream.bufferedReader().readText()
-                } else {
-                    throw IllegalStateException("HTTP ${conn.responseCode}")
-                }
-                conn.disconnect()
-                val code = Regex("[DG]-[A-Z0-9]{4}-[A-Z0-9]{4}").find(body)?.value
-                    ?: throw IllegalStateException("邀请码解析失败")
                 Invite(code = code, link = "$base/?join=$code", server = base)
             }.onSuccess { invite ->
                 db.upsertChat(
@@ -587,9 +818,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (old != null) db.remapChat(old.id, id)
         val existing = db.chat(id)
         db.upsertChat(
-            Chat(
-                id = id,
-                type = "dm",
+            (existing ?: Chat(id = id, type = "dm", name = name.ifBlank { "朋友" })).copy(
                 name = name.ifBlank { existing?.name ?: "朋友" },
                 peerId = peerId,
                 room = room,
@@ -674,6 +903,101 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun chatIdFor(peerId: String): String =
+        db.chats().firstOrNull { it.peerId == peerId }?.id ?: "dm:$peerId"
+
+    private fun refreshChat(chatId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val chats = db.chats()
+            val messages = if (state.activeId == chatId) db.messages(chatId) else state.messages
+            withContext(Dispatchers.Main) { state = state.copy(chats = chats, messages = messages) }
+        }
+    }
+
+    private var typingClearJob: Job? = null
+
+    /** Apply the Web 1.4.3 chat-scoped control frames (reaction/edit/delete/pin/read/typing). */
+    private fun handleControlFrame(peerId: String, name: String, t: String, payload: JSONObject): Boolean {
+        val chatId = chatIdFor(peerId)
+        when (t) {
+            "read" -> {
+                val ids = payload.optJSONArray("ids") ?: return true
+                val wanted = (0 until ids.length()).mapNotNull { runCatching { ids.getString(it) }.getOrNull() }.toSet()
+                viewModelScope.launch(Dispatchers.IO) {
+                    db.messages(chatId).filter { it.fromMe && it.id in wanted && it.status != "read" }
+                        .forEach { db.setMessageStatus(it.id, "read") }
+                    refreshChat(chatId)
+                }
+                return true
+            }
+            "reaction" -> {
+                val msgId = payload.optString("msgId")
+                val emoji = payload.optString("emoji")
+                if (msgId.isBlank() || emoji.isBlank()) return true
+                val add = payload.optString("op", "add") != "remove"
+                viewModelScope.launch(Dispatchers.IO) {
+                    val msg = db.message(msgId) ?: return@launch
+                    val map = msg.reactions.toMutableMap()
+                    val set = (map[emoji] ?: emptyList()).toMutableSet()
+                    if (add) set.add(peerId) else set.remove(peerId)
+                    if (set.isEmpty()) map.remove(emoji) else map[emoji] = set.toList()
+                    db.setReactions(msgId, map)
+                    refreshChat(msg.chatId)
+                }
+                return true
+            }
+            "edit" -> {
+                val msgId = payload.optString("msgId")
+                val text = payload.optString("text").take(4000)
+                if (msgId.isBlank() || text.isBlank()) return true
+                viewModelScope.launch(Dispatchers.IO) {
+                    val msg = db.message(msgId) ?: return@launch
+                    if (msg.fromMe) return@launch
+                    db.editMessage(msgId, text)
+                    refreshChat(msg.chatId)
+                }
+                return true
+            }
+            "delete" -> {
+                val msgId = payload.optString("msgId")
+                if (msgId.isBlank()) return true
+                viewModelScope.launch(Dispatchers.IO) {
+                    val msg = db.message(msgId) ?: return@launch
+                    if (msg.fromMe) return@launch
+                    db.deleteMessage(msgId)
+                    refreshChat(msg.chatId)
+                }
+                return true
+            }
+            "pin" -> {
+                val msgId = payload.optString("msgId")
+                val pinned = payload.optBoolean("pinned")
+                if (msgId.isBlank()) return true
+                viewModelScope.launch(Dispatchers.IO) {
+                    val msg = db.message(msgId) ?: return@launch
+                    db.setPinnedMessage(msg.chatId, msgId, pinned)
+                    refreshChat(msg.chatId)
+                }
+                return true
+            }
+            "typing" -> {
+                val until = payload.optLong("until", System.currentTimeMillis() + 3000)
+                val wait = (until - System.currentTimeMillis()).coerceIn(600L, 8000L)
+                typingClearJob?.cancel()
+                viewModelScope.launch(Dispatchers.Main) {
+                    state = state.copy(typingName = name)
+                    typingClearJob = launch {
+                        delay(wait)
+                        state = state.copy(typingName = null)
+                    }
+                }
+                return true
+            }
+            "profile" -> return true
+        }
+        return false
+    }
+
     private fun receiveMessage(peerId: String, name: String, room: String, payload: JSONObject) {
         val t = payload.optString("t")
         if (t == "call") {
@@ -703,6 +1027,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             return
         }
+        if (handleControlFrame(peerId, name, t, payload)) return
         if (t != "msg") return
         val msg = payload.optJSONObject("msg") ?: return
         ensurePeerChat(peerId, name, room)
@@ -729,6 +1054,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ).encode()
         }
         val existing = db.messages(chatId).firstOrNull { it.id == msg.optString("id") }
+        val reply = msg.optJSONObject("replyTo")
         val local = Message(
             id = msg.optString("id", UUID.randomUUID().toString()),
             chatId = chatId,
@@ -737,7 +1063,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             type = type,
             text = text,
             sender = msg.optString("fromName", name),
-            status = status
+            status = status,
+            senderId = msg.optString("from").ifBlank { peerId },
+            replyToId = reply?.optString("id"),
+            replyName = reply?.optString("name").orEmpty()
+                .ifBlank { reply?.optString("fromName").orEmpty() },
+            replyPreview = reply?.optString("preview").orEmpty()
+                .ifBlank { reply?.optString("text").orEmpty() }
         )
         // Keep a finished download if the metadata message arrives after the bytes.
         db.insertMessage(if (existing?.status == "received") existing else local)
@@ -748,6 +1080,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 messages = if (state.activeId == chatId) db.messages(chatId) else state.messages
             )
         }
+        if (state.activeId == chatId) sendReadReceipts(chatId)
     }
 
     /** User tapped "接收" on a web-sent file that requires explicit accept. */
@@ -917,11 +1250,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 val chats = db.chats()
+                val target = existing ?: chats.firstOrNull { it.room == code }
                 viewModelScope.launch(Dispatchers.Main) {
                     state = state.copy(
                         chats = chats,
                         toast = "已加入对话",
-                        activeId = existing?.id,
+                        activeId = target?.id,
+                        messages = target?.let { db.messages(it.id) } ?: emptyList(),
                         joinOpen = false,
                         joinBusy = false
                     )

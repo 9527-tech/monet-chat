@@ -177,6 +177,7 @@ class PeerManager(
             put("ts", ts)
             put("type", "image")
             put("text", "")
+            put("from", identity.id)
             put("fromName", identity.name)
             put("meta", meta)
         }
@@ -233,7 +234,8 @@ class PeerManager(
                 put("ts", ts)
                 put("type", "file")
                 put("text", "")
-                put("fromName", identity.name)
+                put("from", identity.id)
+            put("fromName", identity.name)
                 put("meta", meta)
             })
             put("room", room)
@@ -287,7 +289,8 @@ class PeerManager(
                 put("ts", ts)
                 put("type", "voice")
                 put("text", "")
-                put("fromName", identity.name)
+                put("from", identity.id)
+            put("fromName", identity.name)
                 put("meta", meta)
             })
             put("room", room)
@@ -327,13 +330,28 @@ class PeerManager(
         return true
     }
 
-    fun sendText(peerId: String, room: String, text: String, msgId: String = java.util.UUID.randomUUID().toString()): Boolean {
+    /** Send an arbitrary control frame ({t:'reaction'|'edit'|'delete'|'pin'|'read'|'typing'}) to a peer. */
+    fun sendControl(peerId: String, payload: JSONObject): Boolean {
+        val link = links[peerId] ?: return false
+        link.sendJson(payload)
+        return link.ready
+    }
+
+    fun sendText(
+        peerId: String,
+        room: String,
+        text: String,
+        msgId: String = java.util.UUID.randomUUID().toString(),
+        reply: JSONObject? = null
+    ): Boolean {
         val msg = JSONObject().apply {
             put("id", msgId)
             put("ts", System.currentTimeMillis())
+            put("from", identity.id)
             put("type", "text")
             put("text", text)
             put("fromName", identity.name)
+            if (reply != null) put("replyTo", reply)
         }
         val payload = JSONObject().apply {
             put("t", "msg")

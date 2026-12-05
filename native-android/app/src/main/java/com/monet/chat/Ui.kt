@@ -6,6 +6,16 @@ import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PauseCircle
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Reply
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
@@ -118,7 +128,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.File
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.hilt.navigation.compose.hiltViewModel
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import java.text.SimpleDateFormat
@@ -126,7 +136,7 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun MonetApp(vm: AppViewModel = viewModel(), initialRoom: String? = null) {
+fun MonetApp(vm: AppViewModel = hiltViewModel(), initialRoom: String? = null) {
     val s = vm.state
     var autoJoined by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(initialRoom, s.ready, s.identity?.id) {
@@ -310,11 +320,13 @@ private fun RailItem(icon: androidx.compose.ui.graphics.vector.ImageVector, labe
 private fun ChatListPane(s: AppUiState, vm: AppViewModel, modifier: Modifier = Modifier) {
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("all") }
+    LaunchedEffect(query) { vm.searchAll(query) }
     val chats = s.chats.filter { chat ->
         (if (s.friendsMode) chat.type == "dm" else true) &&
             (query.isBlank() || chat.name.contains(query, true) || chat.preview.contains(query, true)) &&
             (filter == "all" || (filter == "group" && chat.type == "group") || (filter == "unread" && chat.unread > 0))
     }
+    val hits = if (query.isBlank() || s.friendsMode) emptyList() else s.searchHits
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = modifier) {
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth().padding(start = 18.dp, end = 10.dp, top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -356,7 +368,7 @@ private fun ChatListPane(s: AppUiState, vm: AppViewModel, modifier: Modifier = M
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            if (chats.isEmpty()) {
+            if (chats.isEmpty() && hits.isEmpty()) {
                 Column(
                     Modifier.fillMaxSize().padding(28.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -381,11 +393,48 @@ private fun ChatListPane(s: AppUiState, vm: AppViewModel, modifier: Modifier = M
                 }
             } else {
                 LazyColumn(Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
+                    if (hits.isNotEmpty()) {
+                        item(key = "hits-header") {
+                            Text(
+                                "消息 · ${hits.size}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(start = 12.dp, top = 12.dp, bottom = 4.dp)
+                            )
+                        }
+                        items(hits, key = { "hit:${it.message.id}" }) { hit ->
+                            SearchHitRow(hit) { vm.openSearchHit(hit) }
+                        }
+                        item(key = "hits-sep") { HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant) }
+                    }
                     items(chats, key = { it.id }) { chat ->
                         ChatRow(chat, chat.id == s.activeId) { vm.openChat(chat.id) }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SearchHitRow(hit: SearchHit, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 2.dp).clip(RoundedCornerShape(20.dp))
+            .clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Avatar(hit.chatName, 40.dp)
+        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(hit.chatName, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(formatTime(hit.message.ts), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(
+                hit.message.text.ifBlank { "[${hit.message.type}]" },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2, overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -421,6 +470,19 @@ private fun ChatRow(chat: Chat, active: Boolean, onClick: () -> Unit) {
 private fun ChatPane(s: AppUiState, chat: Chat, vm: AppViewModel, modifier: Modifier = Modifier) {
     val listState = rememberLazyListState()
     var text by remember(chat.id) { mutableStateOf("") }
+    var searching by remember(chat.id) { mutableStateOf(false) }
+    var searchQuery by remember(chat.id) { mutableStateOf("") }
+    LaunchedEffect(searchQuery, searching) {
+        if (searching) vm.searchInChat(chat.id, searchQuery) else vm.searchInChat(chat.id, "")
+    }
+    LaunchedEffect(s.highlightId, s.messages.size) {
+        val id = s.highlightId ?: return@LaunchedEffect
+        val idx = s.messages.indexOfFirst { it.id == id }
+        if (idx >= 0) listState.animateScrollToItem(idx)
+    }
+    BackHandler(enabled = searching || s.activeId != null) {
+        if (searching) searching = false else vm.closeChat()
+    }
     val context = LocalContext.current
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) vm.sendImage(uri)
@@ -456,8 +518,12 @@ private fun ChatPane(s: AppUiState, chat: Chat, vm: AppViewModel, modifier: Modi
         else { pendingCallKind = kind; callPermission.launch(missing.toTypedArray()) }
     }
     DisposableEffect(Unit) { onDispose { vm.releaseVoicePlayer() } }
-    LaunchedEffect(s.messages.size, chat.id) {
+    val lastSig = s.messages.lastOrNull()?.let { "${it.id}:${it.reactions.size}:${it.pinned}:${it.text.length}:${it.edited}" }
+    LaunchedEffect(s.messages.size, chat.id, lastSig) {
         if (s.messages.isNotEmpty()) listState.animateScrollToItem(s.messages.lastIndex)
+    }
+    LaunchedEffect(s.editing?.id) {
+        if (s.editing != null) text = s.editing.text
     }
     Surface(color = MaterialTheme.colorScheme.surface, modifier = modifier) {
         Column(Modifier.fillMaxSize()) {
@@ -468,9 +534,15 @@ private fun ChatPane(s: AppUiState, chat: Chat, vm: AppViewModel, modifier: Modi
                         Column(Modifier.padding(start = 10.dp)) {
                             Text(chat.name, style = MaterialTheme.typography.titleMedium)
                             Text(
-                                if (chat.online) "在线" else if (chat.type == "system") "本机" else "离线 · 上线后自动送达",
+                                when {
+                                    s.typingName != null && s.activeId == chat.id -> "${s.typingName} 正在输入…"
+                                    chat.online -> "在线"
+                                    chat.type == "system" -> "本机"
+                                    else -> "离线 · 上线后自动送达"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (s.typingName != null && s.activeId == chat.id) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -483,12 +555,77 @@ private fun ChatPane(s: AppUiState, chat: Chat, vm: AppViewModel, modifier: Modi
                         IconButton(onClick = { onCall("audio") }) { Icon(Icons.Rounded.Call, "语音通话") }
                         IconButton(onClick = { onCall("video") }) { Icon(Icons.Rounded.Videocam, "视频通话") }
                     }
-                    IconButton(onClick = {}) { Icon(Icons.Rounded.Search, "搜索") }
+                    IconButton(onClick = {
+                        searching = !searching
+                        searchQuery = ""
+                    }) { Icon(if (searching) Icons.Rounded.Close else Icons.Rounded.Search, "搜索") }
                     IconButton(onClick = { vm.openSettings() }) { Icon(Icons.Rounded.Info, "信息") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            val pinnedMsg = chat.pinnedMsgId?.let { id -> s.messages.firstOrNull { it.id == id } }
+            if (pinnedMsg != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        val idx = s.messages.indexOfFirst { it.id == pinnedMsg.id }
+                        if (idx >= 0) vm.highlight(pinnedMsg.id)
+                    }
+                ) {
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.PushPin, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                        Column(Modifier.padding(start = 10.dp).weight(1f)) {
+                            Text("置顶消息", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            Text(
+                                pinnedMsg.text.take(60).ifBlank { "[消息]" },
+                                style = MaterialTheme.typography.bodySmall, maxLines = 1
+                            )
+                        }
+                        IconButton(onClick = { vm.pinMessage(pinnedMsg) }) {
+                            Icon(Icons.Rounded.Close, "取消置顶", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+            if (searching) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("搜索聊天记录") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(26.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+            }
+            if (searching) {
+                LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 10.dp)) {
+                    if (searchQuery.isBlank()) {
+                        item { Text("输入关键词搜索本对话的消息", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(16.dp)) }
+                    } else if (s.chatHits.isEmpty()) {
+                        item { Text("没有找到包含「$searchQuery」的消息", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(16.dp)) }
+                    } else {
+                        items(s.chatHits, key = { "chat-hit:${it.id}" }) { hit ->
+                            Column(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                                    .clickable {
+                                        searching = false
+                                        vm.highlight(hit.id)
+                                    }.padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    if (hit.fromMe) "我" else hit.sender.ifBlank { "对方" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(hit.text, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(formatTime(hit.ts), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            } else {
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -496,12 +633,23 @@ private fun ChatPane(s: AppUiState, chat: Chat, vm: AppViewModel, modifier: Modi
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(s.messages, key = { it.id }) { msg ->
-                    if (msg.type == "system") SystemRow(msg) else MessageRow(msg, vm)
+                    val hl = msg.id == s.highlightId
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .then(
+                                if (hl) Modifier.clip(RoundedCornerShape(14.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f))
+                                else Modifier
+                            )
+                    ) {
+                        if (msg.type == "system") SystemRow(msg) else MessageRow(msg, vm)
+                    }
                 }
+            }
             }
             Composer(
                 text = text,
-                onText = { text = it },
+                onText = { text = it; if (it.isNotEmpty()) vm.notifyTyping() },
                 onSend = { vm.send(text); text = "" },
                 onPick = { imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                 onPickFile = { filePicker.launch(arrayOf("*/*")) },
@@ -509,81 +657,207 @@ private fun ChatPane(s: AppUiState, chat: Chat, vm: AppViewModel, modifier: Modi
                 recording = s.recording,
                 recSeconds = s.recSeconds,
                 onCancelRecord = { vm.stopRecording(cancel = true) },
-                onStopRecord = { vm.stopRecording(cancel = false) }
+                onStopRecord = { vm.stopRecording(cancel = false) },
+                contextKind = when {
+                    s.editing != null -> "edit"
+                    s.replyTo != null -> "reply"
+                    else -> null
+                },
+                contextTitle = when {
+                    s.editing != null -> "正在编辑消息"
+                    s.replyTo != null -> "回复 ${if (s.replyTo.fromMe) "我自己" else s.replyTo.sender.ifBlank { "对方" }}"
+                    else -> ""
+                },
+                contextText = (s.editing ?: s.replyTo)?.let { m ->
+                    if (m.deleted) "此消息已删除" else m.text.take(120)
+                }.orEmpty(),
+                onCancelContext = {
+                    if (s.editing != null) text = s.editing.text
+                    vm.cancelComposerContext()
+                    text = ""
+                }
             )
         }
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun MessageRow(msg: Message, vm: AppViewModel) {
     val mine = msg.fromMe
     val onBubble = if (mine) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
     val subtle = if (mine) MaterialTheme.colorScheme.onPrimary.copy(alpha = .72f) else MaterialTheme.colorScheme.onSurfaceVariant
     val isMedia = msg.type == "image"
+    var menu by remember(msg.id) { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth(),
         horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start,
         verticalAlignment = Alignment.Bottom
     ) {
         if (!mine) Avatar(msg.sender.ifBlank { "对" }, 30.dp, modifier = Modifier.padding(end = 8.dp))
-        Surface(
-            color = if (mine) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = onBubble,
-            shape = RoundedCornerShape(
-                topStart = 18.dp, topEnd = 18.dp,
-                bottomStart = if (mine) 18.dp else 4.dp,
-                bottomEnd = if (mine) 4.dp else 18.dp
-            )
-        ) {
-            Column(Modifier.padding(horizontal = if (isMedia) 4.dp else 14.dp, vertical = if (isMedia) 4.dp else 9.dp)) {
-                if (isMedia) {
-                    val path = remember(msg.text) { msg.fileCard()?.path }
-                    val bmp = remember(path) { path?.let { runCatching { BitmapFactory.decodeFile(it) }.getOrNull() } }
-                    if (bmp != null) {
-                        val ratio = bmp.height.toFloat() / bmp.width.toFloat().coerceAtLeast(1f)
-                        val w = 240.dp
-                        val h = (240f * ratio).coerceIn(120f, 320f).dp
-                        Box {
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = "图片",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.width(w).height(h).clip(RoundedCornerShape(14.dp))
-                            )
+        Column(horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
+            Box {
+                Surface(
+                    color = if (mine) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = onBubble,
+                    shape = RoundedCornerShape(
+                        topStart = 18.dp, topEnd = 18.dp,
+                        bottomStart = if (mine) 18.dp else 4.dp,
+                        bottomEnd = if (mine) 4.dp else 18.dp
+                    ),
+                    modifier = Modifier.pointerInput(msg.id) {
+                        detectTapGestures(onLongPress = { menu = true }, onTap = {
+                            if (msg.pinned) vm.highlight(msg.id)
+                        })
+                    }
+                ) {
+                    Column(Modifier.padding(horizontal = if (isMedia) 4.dp else 14.dp, vertical = if (isMedia) 4.dp else 9.dp)) {
+                        if (msg.replyToId != null) {
                             Surface(
-                                color = Color.Black.copy(alpha = .45f),
-                                shape = RoundedCornerShape(6.dp),
-                                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)
+                                color = onBubble.copy(alpha = .10f),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.padding(bottom = 6.dp).fillMaxWidth()
                             ) {
-                                Text(
-                                    formatTime(msg.ts), style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
+                                Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                                    Text(
+                                        msg.replyName ?: "回复",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (mine) onBubble else MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        msg.replyPreview.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = subtle,
+                                        maxLines = 2
+                                    )
+                                }
                             }
                         }
-                    } else {
-                        Column(Modifier.padding(10.dp)) {
-                            Text("图片", style = MaterialTheme.typography.bodyLarge)
-                            Text("等待图片数据…", style = MaterialTheme.typography.labelSmall, color = subtle)
+                        when {
+                            msg.deleted -> Text(
+                                "此消息已删除", style = MaterialTheme.typography.bodyLarge,
+                                color = subtle, fontStyle = androidx.compose.ui.text.font.FontStyle.Italic
+                            )
+                            isMedia -> {
+                                val path = remember(msg.text) { msg.fileCard()?.path }
+                                val bmp = remember(path) { path?.let { runCatching { BitmapFactory.decodeFile(it) }.getOrNull() } }
+                                if (bmp != null) {
+                                    val ratio = bmp.height.toFloat() / bmp.width.toFloat().coerceAtLeast(1f)
+                                    val w = 240.dp
+                                    val h = (240f * ratio).coerceIn(120f, 320f).dp
+                                    Box {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = "图片",
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.width(w).height(h).clip(RoundedCornerShape(14.dp))
+                                        )
+                                        Surface(
+                                            color = Color.Black.copy(alpha = .45f),
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)
+                                        ) {
+                                            Text(
+                                                formatTime(msg.ts), style = MaterialTheme.typography.labelSmall,
+                                                color = Color.White,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Column(Modifier.padding(10.dp)) {
+                                        Text("图片", style = MaterialTheme.typography.bodyLarge)
+                                        Text("等待图片数据…", style = MaterialTheme.typography.labelSmall, color = subtle)
+                                    }
+                                }
+                            }
+                            msg.type == "voice" -> VoiceBubble(msg, vm, subtle)
+                            msg.type == "file" -> FileBubble(msg, vm, subtle)
+                            msg.type == "call" -> CallRecordRow(msg, subtle)
+                            else -> Text(msg.text, style = MaterialTheme.typography.bodyLarge)
+                        }
+                        if (!isMedia) {
+                            Row(Modifier.align(Alignment.End).padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (msg.pinned) {
+                                    Icon(
+                                        Icons.Rounded.PushPin, "已置顶",
+                                        modifier = Modifier.size(11.dp).padding(end = 3.dp), tint = subtle
+                                    )
+                                }
+                                if (msg.edited && !msg.deleted) {
+                                    Text("已编辑 · ", style = MaterialTheme.typography.labelSmall, color = subtle)
+                                }
+                                if (mine && msg.status == "queued") {
+                                    Text("待发送", style = MaterialTheme.typography.labelSmall, color = subtle, modifier = Modifier.padding(end = 6.dp))
+                                }
+                                Text(formatTime(msg.ts), style = MaterialTheme.typography.labelSmall, color = subtle)
+                            }
                         }
                     }
-                } else if (msg.type == "voice") {
-                    VoiceBubble(msg, vm, subtle)
-                } else if (msg.type == "file") {
-                    FileBubble(msg, vm, subtle)
-                } else if (msg.type == "call") {
-                    CallRecordRow(msg, subtle)
-                } else {
-                    Text(msg.text, style = MaterialTheme.typography.bodyLarge)
                 }
-                if (!isMedia) {
-                    Row(Modifier.align(Alignment.End).padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (mine && msg.status == "queued") {
-                            Text("待发送", style = MaterialTheme.typography.labelSmall, color = subtle, modifier = Modifier.padding(end = 6.dp))
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(
+                        text = { Text("回复") },
+                        leadingIcon = { Icon(Icons.Rounded.Reply, null) },
+                        onClick = { menu = false; vm.startReply(msg) }
+                    )
+                    if (mine && msg.type == "text" && !msg.deleted) {
+                        DropdownMenuItem(
+                            text = { Text("编辑") },
+                            leadingIcon = { Icon(Icons.Rounded.Edit, null) },
+                            onClick = { menu = false; vm.startEdit(msg) }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(if (msg.pinned) "取消置顶" else "置顶") },
+                        leadingIcon = { Icon(Icons.Rounded.PushPin, null) },
+                        onClick = { menu = false; vm.pinMessage(msg) }
+                    )
+                    if (mine && !msg.deleted) {
+                        DropdownMenuItem(
+                            text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = { Icon(Icons.Rounded.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                            onClick = { menu = false; vm.deleteMessage(msg) }
+                        )
+                    }
+                    HorizontalDivider()
+                    Text(
+                        "添加反应",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 16.dp, top = 8.dp, bottom = 4.dp)
+                    )
+                    Row(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
+                        listOf("👍", "❤️", "😂", "😮", "😢", "🎉").forEach { emoji ->
+                            Text(
+                                emoji,
+                                style = MaterialTheme.typography.titleLarge,
+                                modifier = Modifier
+                                    .clickable { menu = false; vm.toggleReaction(msg, emoji) }
+                                    .padding(6.dp)
+                            )
                         }
-                        Text(formatTime(msg.ts), style = MaterialTheme.typography.labelSmall, color = subtle)
+                    }
+                }
+            }
+            if (msg.reactions.isNotEmpty()) {
+                FlowRow(
+                    modifier = Modifier.padding(top = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    msg.reactions.forEach { (emoji, who) ->
+                        val mineReacted = vm.state.identity?.id?.let { it in who } == true
+                        Surface(
+                            color = if (mineReacted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.clickable { vm.toggleReaction(msg, emoji) }
+                        ) {
+                            Text(
+                                "$emoji ${who.size}",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -724,10 +998,42 @@ private fun Composer(
     recording: Boolean,
     recSeconds: Int,
     onCancelRecord: () -> Unit,
-    onStopRecord: () -> Unit
+    onStopRecord: () -> Unit,
+    contextKind: String? = null,
+    contextTitle: String = "",
+    contextText: String = "",
+    onCancelContext: () -> Unit = {}
 ) {
     Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
-        if (recording) {
+        Column {
+            if (contextKind != null) {
+                Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            if (contextKind == "edit") Icons.Rounded.Edit else Icons.Rounded.Reply,
+                            null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column(Modifier.padding(start = 10.dp).weight(1f)) {
+                            Text(contextTitle, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                            Text(
+                                contextText, style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(onClick = onCancelContext) {
+                            Icon(Icons.Rounded.Close, "取消", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+            if (recording) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -770,6 +1076,7 @@ private fun Composer(
                     }
                 }
                 IconButton(onClick = onMic) { Icon(Icons.Rounded.Mic, "录音") }
+            }
             }
         }
     }
