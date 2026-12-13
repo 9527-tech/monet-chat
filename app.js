@@ -13,6 +13,7 @@ import {
 } from './src/crypto.js';
 import { SignalClient, normalizeRoomCode } from './src/signaling.js';
 import { PeerManager } from './src/peer.js';
+import { createServerlessOffer, createServerlessAnswer, acceptServerlessAnswer } from './src/serverless.js';
 import { CallManager } from './src/calls.js';
 import {
   WALLPAPERS, STYLE_NAMES, applyScheme, applyWallpaper, effectiveDark,
@@ -1179,7 +1180,7 @@ async function showInviteModal(chat) {
 }
 
 function inviteCodeFromText(text = '') {
-  const match = String(text).match(/[DG]-[A-Z0-9]{4}-[A-Z0-9]{4}/i);
+  const match = String(text).match(/[DG]-[A-Z0-9]{4,6}-[A-Z0-9]{4,6}/i);
   return match ? match[0].toUpperCase() : '';
 }
 
@@ -1322,14 +1323,14 @@ async function joinByCode(codeArg) {
     code = await promptDialog({
       title: '加入会话',
       label: '邀请码',
-      placeholder: '例如 D-A1B2-C3D4',
+      placeholder: '例如 D-A1B2C-D3E4F',
       confirmText: '加入',
       iconName: 'qr_code_scanner',
     });
   }
   if (!code) return;
   code = normalizeRoomCode(code);
-  if (!/^[DG]-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) {
+  if (!/^[DG]-[A-Z0-9]{4,6}-[A-Z0-9]{4,6}$/.test(code)) {
     toast('邀请码格式不正确', { type: 'error' });
     return;
   }
@@ -1356,6 +1357,104 @@ async function joinByCode(codeArg) {
     toast(room.kind === 'group' ? '已加入群聊' : '已加入对话', { type: 'success' });
   } catch (err) {
     toast(err.message || '加入失败，邀请码可能已过期', { type: 'error' });
+  }
+}
+
+
+/* ------------------------- serverless mode ------------------------- */
+
+async function ensurePeerManager() {
+  if (!state.me) throw new Error('请先创建身份');
+  if (!state.peer) await initNetwork();
+  return state.peer;
+}
+
+async function openServerlessChat(profile) {
+  const chat = await ensureDmChat(profile, 'serverless');
+  await persistChat(chat);
+  renderSidebar();
+  await openChat(chat.id);
+  return chat;
+}
+
+async function serverlessInvite() {
+  try {
+    await ensurePeerManager();
+    toast('正在生成无服务器邀请码…');
+    const { pc, channel, fileChannel, code } = await createServerlessOffer({
+      settings: state.settings,
+      profile: publicProfile(state.me, { includeAvatar: true }),
+    });
+    openModal({
+      title: '无服务器邀请',
+      subtitle: '把邀请码发给朋友，对方把应答码发回来后粘贴到下面',
+      iconName: 'link_off',
+      size: 'md',
+      content: `<div class="invite-box">
+        <textarea id="sl-offer" readonly rows="5" style="width:100%">${escapeHTML(code)}</textarea>
+        <p class="invite-hint">不需要信令服务器。邀请码包含你的连接地址，只发给预期中的朋友。</p>
+        <textarea id="sl-answer" rows="5" style="width:100%" placeholder="粘贴对方发回的应答码"></textarea>
+      </div>`,
+      actions: [
+        { label: '复制邀请码', variant: 'tonal', icon: 'content_copy', keepOpen: true, onClick: async () => { await copyText(code); toast('邀请码已复制', { type: 'success' }); } },
+        {
+          label: '连接', variant: 'filled',
+          onClick: async (close, layer) => {
+            const answerCode = layer.querySelector('#sl-answer')?.value?.trim();
+            if (!answerCode) { toast('先粘贴对方的应答码', { type: 'warning' }); return false; }
+            try {
+              const profile = await acceptServerlessAnswer(pc, answerCode);
+              await state.peer.connectServerless(profile, pc, [channel, fileChannel]);
+              await openServerlessChat(profile);
+              toast('无服务器直连建立中', { type: 'success' });
+            } catch (err) {
+              toast(err.message || '应答码无效', { type: 'error' });
+              return false;
+            }
+          },
+        },
+      ],
+    });
+  } catch (err) {
+    toast(err.message || '生成邀请码失败', { type: 'error' });
+  }
+}
+
+async function serverlessJoin() {
+  try {
+    await ensurePeerManager();
+    const offerCode = await promptDialog({
+      title: '无服务器加入',
+      label: '邀请码',
+      placeholder: '粘贴对方的 MONET1. 邀请码',
+      confirmText: '生成应答码',
+      iconName: 'key',
+    });
+    if (!offerCode) return;
+    const { pc, channel, fileChannel, code, remoteProfile } = await createServerlessAnswer(offerCode.trim(), {
+      settings: state.settings,
+      profile: publicProfile(state.me, { includeAvatar: true }),
+    });
+    const [dataChannel, fileCh] = await Promise.all([
+      Promise.race([channel, new Promise((r) => setTimeout(() => r(null), 15000))]),
+      Promise.race([fileChannel, new Promise((r) => setTimeout(() => r(null), 15000))]),
+    ]);
+    await state.peer.connectServerless(remoteProfile, pc, [dataChannel, fileCh].filter(Boolean));
+    openModal({
+      title: '把应答码发回去',
+      subtitle: '对方粘贴应答码后，你们就会直接连上',
+      iconName: 'key',
+      size: 'md',
+      content: `<div class="invite-box">
+        <textarea id="sl-answer-code" readonly rows="5" style="width:100%">${escapeHTML(code)}</textarea>
+      </div>`,
+      actions: [
+        { label: '复制应答码', variant: 'tonal', icon: 'content_copy', keepOpen: true, onClick: async () => { await copyText(code); toast('应答码已复制', { type: 'success' }); } },
+        { label: '打开对话', variant: 'filled', onClick: async () => { await openServerlessChat(remoteProfile); } },
+      ],
+    });
+  } catch (err) {
+    toast(err.message || '邀请码无效', { type: 'error' });
   }
 }
 
@@ -1461,6 +1560,8 @@ function openNewMenu(anchor) {
     items: [
       { icon: 'add_comment', label: '新对话', hint: '生成邀请码，一对一加密聊天', onClick: () => createInvite('dm') },
       { icon: 'group_add', label: '创建群聊', hint: '最多 12 人，P2P 网状连接', onClick: () => createInvite('group') },
+      { icon: 'link_off', label: '无服务器邀请', hint: '不用信令服务器，交换邀请码直连', onClick: () => serverlessInvite() },
+      { icon: 'key', label: '无服务器加入', hint: '粘贴对方的无服务器邀请码', onClick: () => serverlessJoin() },
     ],
   });
 }

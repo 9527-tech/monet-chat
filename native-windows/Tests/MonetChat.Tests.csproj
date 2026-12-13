@@ -14,6 +14,7 @@
     <Compile Include="..\Core\Crypto.cs" Link="Core\Crypto.cs" />
     <Compile Include="..\Core\Store.cs" Link="Core\Store.cs" />
     <Compile Include="..\Core\Signaling.cs" Link="Core\Signaling.cs" />
+    <Compile Include="..\Core\Serverless.cs" Link="Core\Serverless.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -27,6 +27,7 @@ class SignalingClient(
     private var socket: WebSocket? = null
     private var welcome: CompletableDeferred<Unit>? = null
     @Volatile private var closed = false
+    @Volatile private var sessionToken: String? = null
     @Volatile var connected = false
         private set
 
@@ -55,6 +56,7 @@ class SignalingClient(
                     val event = obj.optString("event")
                     val data = obj.optJSONObject("data") ?: JSONObject()
                     if (event == "welcome") {
+                        sessionToken = data.optString("sessionToken").ifBlank { sessionToken }
                         connected = true
                         if (done.isCompleted.not()) done.complete(Unit)
                     }
@@ -113,10 +115,11 @@ class SignalingClient(
         .getOrDefault(false)
 
     private fun post(path: String, body: JSONObject): JSONObject {
-        val request = Request.Builder()
+        val builder = Request.Builder()
             .url(base + path)
             .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
+        sessionToken?.let { builder.header("X-Monet-Session", it) }
+        val request = builder.build()
         http.newCall(request).execute().use { response ->
             val text = response.body?.string().orEmpty()
             if (!response.isSuccessful) {

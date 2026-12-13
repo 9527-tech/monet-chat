@@ -120,10 +120,13 @@ npm run dist:linux       # Linux tar
 ├─ src/                             加密、P2P、通话、主题、UI、渲染
 ├─ electron/                        Windows 桌面壳、托盘、更新 IPC
 ├─ android/                         Capacitor Android 工程
+├─ native-android/                  原生 Android（Kotlin / Compose）
+├─ native-windows/                  原生 Windows（.NET）
+├─ native-linux/                    原生 Linux
 ├─ ios/ macos/ linux/               各平台工程与说明
-├─ docs/                            公网、自动更新、联调记录
-├─ scripts/                         构建与 Playwright 验证脚本
-└─ release/                         安装包与校验和
+├─ serverless.html / netcheck.html  无服务器模式原型 / 连通性自检
+├─ docs/                            公网、自动更新、联调记录、无服务器方案
+└─ scripts/                         构建与 Playwright 验证脚本
 ```
 
 MIT License.

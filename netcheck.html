@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monet Chat 连通性自检</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px auto; max-width: 720px; padding: 0 16px; line-height: 1.6; }
+  h1 { font-size: 20px; }
+  table { width: 100%; border-collapse: collapse; margin: 16px 0; }
+  td, th { border-bottom: 1px solid #ddd; padding: 8px 6px; text-align: left; font-size: 14px; word-break: break-all; }
+  .ok { color: #137333; font-weight: 600; }
+  .fail { color: #b3261e; font-weight: 600; }
+  .wait { color: #888; }
+  button { padding: 10px 20px; font-size: 15px; border-radius: 999px; border: 0; background: #6750a4; color: #fff; cursor: pointer; }
+  p.note { color: #555; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>Monet Chat 连通性自检</h1>
+<p class="note">在你自己的手机 / 电脑网络下测试各条「牵线」路径是否可用：STUN（查公网地址）、公共 WebTorrent tracker 与 Nostr 中继（无自建服务器信令）。结果只代表当前网络，Wi-Fi 和移动数据建议各测一次。</p>
+<button id="run">开始测试</button>
+<table>
+  <thead><tr><th>类型</th><th>端点</th><th>结果</th><th>耗时</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<p class="note" id="summary"></p>
+<script>
+const STUN = [
+  'stun:stun.miwifi.com:3478',
+  'stun:stun.chat.bilibili.com:3478',
+  'stun:stun.douyucdn.cn:18000',
+  'stun:stun.cloudflare.com:3478',
+  'stun:stun.l.google.com:19302',
+];
+const WSS = [
+  ['tracker', 'wss://tracker.openwebtorrent.com'],
+  ['tracker', 'wss://tracker.webtorrent.dev'],
+  ['tracker', 'wss://tracker.btorrent.xyz'],
+  ['nostr', 'wss://relay.damus.io'],
+  ['nostr', 'wss://nos.lol'],
+  ['nostr', 'wss://relay.primal.net'],
+];
+const rows = document.getElementById('rows');
+function addRow(kind, endpoint) {
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td>${kind}</td><td>${endpoint}</td><td class="wait">测试中…</td><td></td>`;
+  rows.appendChild(tr);
+  return tr;
+}
+function setResult(tr, ok, ms, extra = '') {
+  const cells = tr.querySelectorAll('td');
+  cells[2].textContent = (ok ? '可用' : '不可用') + extra;
+  cells[2].className = ok ? 'ok' : 'fail';
+  cells[3].textContent = ms != null ? `${ms} ms` : '';
+}
+function testStun(url) {
+  return new Promise((resolve) => {
+    const start = performance.now();
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: url }] });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      pc.close();
+      resolve({ ok, ms: Math.round(performance.now() - start) });
+    };
+    pc.createDataChannel('probe');
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate && ev.candidate.type === 'srflx') finish(true);
+      if (!ev.candidate) finish(false);
+    };
+    pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => finish(false));
+    setTimeout(() => finish(false), 6000);
+  });
+}
+function testWss(url) {
+  return new Promise((resolve) => {
+    const start = performance.now();
+    let done = false;
+    const ws = new WebSocket(url);
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { ws.close(); } catch {}
+      resolve({ ok, ms: Math.round(performance.now() - start) });
+    };
+    ws.onopen = () => finish(true);
+    ws.onerror = () => finish(false);
+    setTimeout(() => finish(false), 8000);
+  });
+}
+document.getElementById('run').onclick = async () => {
+  rows.innerHTML = '';
+  document.getElementById('summary').textContent = '';
+  const jobs = [];
+  for (const url of STUN) {
+    const tr = addRow('STUN', url);
+    jobs.push(testStun(url).then(({ ok, ms }) => { setResult(tr, ok, ms); return { kind: 'STUN', ok }; }));
+  }
+  for (const [kind, url] of WSS) {
+    const tr = addRow(kind, url);
+    jobs.push(testWss(url).then(({ ok, ms }) => { setResult(tr, ok, ms); return { kind, ok }; }));
+  }
+  const results = await Promise.all(jobs);
+  const okKinds = [...new Set(results.filter((r) => r.ok).map((r) => r.kind))];
+  document.getElementById('summary').textContent = okKinds.length
+    ? `当前网络可用的路径：${okKinds.join('、')}。只要有一条信令路径（tracker / nostr / 自建服务器）加一条 STUN 可用，无服务器模式就能工作。`
+    : '当前网络下全部不可用：请改用自建信令服务器，或二维码手动交换模式。';
+};
+</script>
+</body>
+</html>

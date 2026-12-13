@@ -67,7 +67,11 @@ public sealed class PeerManager
     public List<RTCIceServer> IceServers()
     {
         var list = new List<RTCIceServer>();
-        foreach (var u in new[] { "stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302" })
+        // Domestic STUN first: Google STUN is unreliable from mainland China.
+        foreach (var u in new[] {
+            "stun:stun.miwifi.com:3478", "stun:stun.chat.bilibili.com:3478",
+            "stun:stun.douyucdn.cn:18000", "stun:stun.cloudflare.com:3478",
+            "stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302" })
             list.Add(new RTCIceServer { urls = u });
         if (!string.IsNullOrWhiteSpace(_turnUrl))
         {
@@ -127,6 +131,72 @@ public sealed class PeerManager
     }
 
     public PeerLink? Link(string peerId) => Links.TryGetValue(peerId, out var l) ? l : null;
+
+    /* ------------------------- serverless mode ------------------------- */
+
+    private PeerLink? _pendingServerless;
+
+    /// <summary>Step 1 (initiator): generate an invite code to send out-of-band.</summary>
+    public void CreateServerlessOffer(Action<string> onCode, Action<string> onError)
+    {
+        try
+        {
+            var dummy = new PeerProfile { Id = "serverless-pending", Name = "对方", EcdhPub = "" };
+            var link = new PeerLink(_identity, _signal, dummy, IceServers(), _events).WithRoom("serverless");
+            link.Serverless = true;
+            link.ServerlessCodeCallback = onCode;
+            _pendingServerless = link;
+            link.StartServerlessOffer();
+        }
+        catch (Exception ex) { onError(ex.Message); }
+    }
+
+    /// <summary>Step 3 (initiator): accept the responder's answer code.</summary>
+    public void AcceptServerlessAnswer(string code, Action<string> onError)
+    {
+        try
+        {
+            var payload = ServerlessCodec.Decode(code);
+            if (Str(payload, "kind") != "answer") throw new InvalidOperationException("这不是应答码");
+            if (!payload.TryGetProperty("profile", out var profile))
+                throw new InvalidOperationException("应答码缺少身份资料");
+            if (!MonetCrypto.VerifyProfile(profile))
+                throw new InvalidOperationException("对端身份验证失败");
+            var link = _pendingServerless ?? throw new InvalidOperationException("请先生成邀请码");
+            _pendingServerless = null;
+            link.AdoptPeer(PeerProfile.From(profile));
+            Links[link.PeerId] = link;
+            var sdp = payload.GetProperty("sdp");
+            _ = link.SetRemoteAsync(Str(sdp, "type"), Str(sdp, "sdp"));
+        }
+        catch (Exception ex) { onError(ex.Message); }
+    }
+
+    /// <summary>Step 2 (responder): turn an invite code into an answer code.</summary>
+    public void CreateServerlessAnswer(string code, Action<string> onCode, Action<string> onError)
+    {
+        try
+        {
+            var payload = ServerlessCodec.Decode(code);
+            if (Str(payload, "kind") != "offer") throw new InvalidOperationException("这不是发起方的邀请码");
+            if (!payload.TryGetProperty("profile", out var profile))
+                throw new InvalidOperationException("邀请码缺少身份资料");
+            if (!MonetCrypto.VerifyProfile(profile))
+                throw new InvalidOperationException("对端身份验证失败");
+            var link = new PeerLink(_identity, _signal, PeerProfile.From(profile), IceServers(), _events)
+                .WithRoom("serverless");
+            link.Serverless = true;
+            link.ServerlessCodeCallback = onCode;
+            Links[link.PeerId] = link;
+            link.StartServerlessAnswer();
+            var sdp = payload.GetProperty("sdp");
+            _ = link.SetRemoteAsync(Str(sdp, "type"), Str(sdp, "sdp"));
+        }
+        catch (Exception ex) { onError(ex.Message); }
+    }
+
+    private static string Str(JsonElement e, string name) =>
+        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
 
     public string? TargetPeer(string? preferred, string? room)
     {
@@ -191,12 +261,41 @@ public sealed class PeerLink
     private readonly SignalingClient _signal;
     private readonly PeerEvents _events;
     private readonly List<RTCIceServer> _ice;
-    public readonly string PeerId;
-    public readonly PeerProfile Profile;
+    public string PeerId { get; private set; }
+    public PeerProfile Profile { get; private set; }
+    public bool Serverless { get; set; }
+    public Action<string>? ServerlessCodeCallback { get; set; }
+    private bool _serverlessCodeSent;
+
+    public void AdoptPeer(PeerProfile profile)
+    {
+        Profile = profile;
+        PeerId = profile.Id;
+        _peerName = profile.Name;
+    }
+
+    public void StartServerlessOffer() { _initiator = true; Start(); }
+    public void StartServerlessAnswer() { _initiator = false; Start(); }
+
+    private void EmitServerlessCode(string kind)
+    {
+        if (_serverlessCodeSent) return;
+        var desc = _pc?.localDescription;
+        if (desc == null) return;
+        _serverlessCodeSent = true;
+        var profile = JsonSerializer.Deserialize<JsonElement>(_identity.PublicJson());
+        var code = ServerlessCodec.Encode(kind, desc.type.ToString(), desc.sdp, profile);
+        ServerlessCodeCallback?.Invoke(code);
+    }
+
+    private void ScheduleServerlessCode(string kind) =>
+        _ = Task.Run(async () => { await Task.Delay(8000); EmitServerlessCode(kind); });
     public readonly HashSet<string> Rooms = new();
     private RTCPeerConnection? _pc;
     private RTCDataChannel? _channel, _fileChannel;
     private byte[]? _key;
+    private byte[]? _staticKey;
+    private MonetCrypto.Ephemeral? _ephemeral;
     private string _peerName;
     private volatile bool _ready, _closed, _remoteSet, _announced;
     private bool _initiator;
@@ -230,6 +329,7 @@ public sealed class PeerLink
         _pc = pc;
         pc.onicecandidate += c =>
         {
+            if (Serverless) return;
             var sdp = c?.candidate;
             if (string.IsNullOrWhiteSpace(sdp)) return;
             _ = _signal.SendSignalAsync(PeerId, FirstRoom(), new { kind = "candidate", candidate = new { candidate = sdp, sdpMid = c.sdpMid, sdpMLineIndex = c.sdpMLineIndex } });
@@ -251,6 +351,11 @@ public sealed class PeerLink
                     _events.OnStatus?.Invoke("P2P 连接中断");
                     break;
             }
+        };
+        pc.onicegatheringstatechange += state =>
+        {
+            if (Serverless && state == RTCIceGatheringState.complete)
+                EmitServerlessCode(_initiator ? "offer" : "answer");
         };
         pc.ondatachannel += dc =>
         {
@@ -298,6 +403,7 @@ public sealed class PeerLink
         {
             var offer = pc.createOffer(null);
             await pc.setLocalDescription(offer);
+            if (Serverless) { ScheduleServerlessCode("offer"); return; }
             var sent = await _signal.SendSignalAsync(PeerId, FirstRoom(), new { kind = "description", description = new { type = "offer", sdp = offer.sdp } });
             Log.Info("peer", $"offer sent={sent} peer={PeerId[..8]}");
             if (!sent && !_ready) ScheduleReconnect("offer-not-delivered");
@@ -328,6 +434,7 @@ public sealed class PeerLink
             {
                 var answer = pc.createAnswer(null);
                 await pc.setLocalDescription(answer);
+                if (Serverless) { ScheduleServerlessCode("answer"); return; }
                 var sent = await _signal.SendSignalAsync(PeerId, FirstRoom(), new { kind = "description", description = new { type = "answer", sdp = answer.sdp } });
                 Log.Info("peer", $"answer sent={sent} peer={PeerId[..8]}");
             }
@@ -353,17 +460,23 @@ public sealed class PeerLink
     {
         try
         {
-            if (_key == null)
+            if (_staticKey == null)
             {
-                try { _key = MonetCrypto.DeriveSessionKey(_identity, PeerId, Profile.EcdhPub); }
+                try { _staticKey = MonetCrypto.DeriveSessionKey(_identity, PeerId, Profile.EcdhPub); }
                 catch (Exception ex) { Log.Warn("peer", $"key derivation failed: {ex.Message}"); _events.OnStatus?.Invoke("密钥协商失败"); return; }
             }
+            _key = _staticKey;
+            // fs1: throwaway ECDH keypair; public half rides inside the
+            // static-key-encrypted hello (forward secrecy, see Crypto.cs).
+            try { _ephemeral?.Dispose(); _ephemeral = MonetCrypto.CreateEphemeral(); }
+            catch { _ephemeral = null; }
             var hello = JsonSerializer.SerializeToElement(new
             {
                 t = "hello",
                 profile = JsonSerializer.Deserialize<JsonElement>(_identity.PublicJson()),
                 rooms = Rooms.ToList(),
-                caps = new[] { "text", "file", "voice", "call", "reaction", "edit", "receipt" },
+                caps = new[] { "text", "file", "voice", "call", "reaction", "edit", "receipt", "fs1" },
+                eph = _ephemeral?.Pub,
                 ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             });
             Log.Info("peer", $"sending hello rooms={Rooms.Count} peer={PeerId[..8]}");
@@ -379,7 +492,7 @@ public sealed class PeerLink
         if (_key == null)
         {
             // Passive side: the remote hello can arrive before our own channel's onopen fires.
-            try { _key = MonetCrypto.DeriveSessionKey(_identity, PeerId, Profile.EcdhPub); }
+            try { _staticKey = MonetCrypto.DeriveSessionKey(_identity, PeerId, Profile.EcdhPub); _key = _staticKey; }
             catch { Log.Warn("peer", "key derivation failed"); return; }
         }
         switch (bytes[0])
@@ -389,7 +502,12 @@ public sealed class PeerLink
                     if (bytes.Length < 14) return;
                     byte[] plain;
                     try { plain = MonetCrypto.Decrypt(_key, bytes[1..13], bytes[13..]); }
-                    catch { Log.Warn("peer", "decrypt failed"); return; }
+                    catch
+                    {
+                        // Frames sent before the fs1 switch use the static key.
+                        try { plain = MonetCrypto.Decrypt(_staticKey!, bytes[1..13], bytes[13..]); }
+                        catch { Log.Warn("peer", "decrypt failed"); return; }
+                    }
                     JsonElement obj;
                     try { obj = JsonDocument.Parse(plain).RootElement.Clone(); } catch { return; }
                     var t = obj.TryGetProperty("t", out var tt) ? tt.GetString() ?? "" : "";
@@ -423,6 +541,12 @@ public sealed class PeerLink
                                 Log.Info("peer", $"verify profile={verified} peer={PeerId[..8]}");
                                 if (!verified) { _events.OnStatus?.Invoke("对端身份签名校验失败"); return; }
                                 if (Str(prof, "ecdhPub") != Profile.EcdhPub) { _events.OnStatus?.Invoke("对端密钥与信令不一致"); return; }
+                                var peerEph = Str(obj, "eph");
+                                if (peerEph.Length > 0 && _ephemeral != null)
+                                {
+                                    try { _key = MonetCrypto.DeriveEphemeralKey(_identity, PeerId, Profile.EcdhPub, _ephemeral, peerEph); }
+                                    catch { _key = _staticKey; }
+                                }
                                 _peerName = Str(prof, "name", _peerName);
                                 _ready = true;
                                 if (!_announced) { _announced = true; _events.OnPeerReady?.Invoke(PeerId, _peerName); }
@@ -448,7 +572,8 @@ public sealed class PeerLink
                     int index = (bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3];
                     o += 4;
                     if (!_incoming.TryGetValue(id, out var tf) || index < 0 || index >= tf.Chunks.Length || tf.Chunks[index] != null) return;
-                    try { tf.Chunks[index] = MonetCrypto.Decrypt(_key, bytes[o..(o + 12)], bytes[(o + 12)..]); } catch { }
+                    try { tf.Chunks[index] = MonetCrypto.Decrypt(_key, bytes[o..(o + 12)], bytes[(o + 12)..]); }
+                    catch { try { tf.Chunks[index] = MonetCrypto.Decrypt(_staticKey!, bytes[o..(o + 12)], bytes[(o + 12)..]); } catch { } }
                     return;
                 }
         }
@@ -530,6 +655,7 @@ public sealed class PeerLink
 
     private void ScheduleReconnect(string reason)
     {
+        if (Serverless) return;
         if (_closed) return;
         var delay = Math.Min(3000L << Math.Min(_reconnectAttempts, 4), 60000L);
         _reconnectAttempts++;
@@ -557,6 +683,10 @@ public sealed class PeerLink
     {
         _closed = true;
         _ready = false;
+        _key = null;
+        _staticKey = null;
+        _ephemeral?.Dispose();
+        _ephemeral = null;
         _reconnectCts?.Cancel();
         try { _channel?.close(); } catch { }
         try { _fileChannel?.close(); } catch { }
