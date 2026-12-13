@@ -16,6 +16,7 @@ public sealed class SignalingClient : IDisposable
     public string Base { get; }
     public string Id { get; }
     public bool Connected { get; private set; }
+    private string? _sessionToken;
     public event Action<string, JsonElement>? OnEvent;
     public event Action<bool>? OnConnection;
 
@@ -77,6 +78,10 @@ public sealed class SignalingClient : IDisposable
                     }
                     if (ev == "welcome")
                     {
+                        if (data.ValueKind == JsonValueKind.Object
+                            && data.TryGetProperty("sessionToken", out var tok)
+                            && tok.ValueKind == JsonValueKind.String)
+                            _sessionToken = tok.GetString();
                         Connected = true;
                         _welcome.TrySetResult();
                     }
@@ -108,7 +113,12 @@ public sealed class SignalingClient : IDisposable
 
     public async Task<JsonElement> PostAsync(string path, object body, CancellationToken ct = default)
     {
-        using var resp = await _http.PostAsJsonAsync(Base + path, body, ct);
+        using var req = new HttpRequestMessage(HttpMethod.Post, Base + path)
+        {
+            Content = JsonContent.Create(body),
+        };
+        if (_sessionToken != null) req.Headers.Add("X-Monet-Session", _sessionToken);
+        using var resp = await _http.SendAsync(req, ct);
         var text = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
         {

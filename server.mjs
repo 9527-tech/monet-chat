@@ -14,6 +14,7 @@ import { readFile, stat, access } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
 import { EventEmitter } from 'node:events';
+import { gzipSync } from 'node:zlib';
 import { WebSocketServer } from 'ws';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -351,7 +352,7 @@ function randomCode(n = 4) {
 }
 
 function roomCode(kind) {
-  return `${kind === 'group' ? 'G' : 'D'}-${randomCode(4)}-${randomCode(4)}`;
+  return `${kind === 'group' ? 'G' : 'D'}-${randomCode(5)}-${randomCode(5)}`;
 }
 
 const MIME = {
@@ -382,7 +383,7 @@ const MIME = {
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Monet-Session');
 }
 
 function json(res, code, obj) {
@@ -536,6 +537,32 @@ function dropClient(id) {
   }
 }
 
+/* Session tokens: issued in the welcome event, required on every
+   state-changing API call. Without this, anyone who learns a client id
+   (it is public in rooms) could impersonate that client: send signals,
+   rewrite its profile, or kick it offline. */
+function authedClient(req, body, id) {
+  const client = clients.get(id);
+  if (!client) return null;
+  const token = String(req.headers['x-monet-session'] || body?.token || '');
+  if (!token || token.length !== client.token.length) return null;
+  return crypto.timingSafeEqual(Buffer.from(token), Buffer.from(client.token)) ? client : null;
+}
+
+/* Simple per-IP sliding-window rate limit for room creation / joining,
+   which are the enumeration and spam surfaces. */
+const rateBuckets = new Map();
+function rateLimited(req, bucket, limit, windowMs) {
+  const ip = req.socket.remoteAddress || 'unknown';
+  const key = `${bucket}:${ip}`;
+  const now = Date.now();
+  const hits = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+  hits.push(now);
+  rateBuckets.set(key, hits);
+  if (rateBuckets.size > 10000) rateBuckets.clear();
+  return hits.length > limit;
+}
+
 function closeClientStream(client, reason = 'replaced') {
   try {
     sseWrite(client.res, 'bye', { reason });
@@ -602,6 +629,10 @@ async function handleApi(req, res, url) {
   }
 
   if (pathname === '/api/rooms' && req.method === 'POST') {
+    if (rateLimited(req, 'rooms', 30, 60 * 1000)) {
+      json(res, 429, { error: '创建房间太频繁，请稍后再试' });
+      return true;
+    }
     const body = await readBody(req);
     const kind = body.kind === 'group' ? 'group' : 'dm';
     const name = cleanName(body.name) || (kind === 'group' ? '新的群聊' : '私聊');
@@ -639,9 +670,15 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     const id = String(body.id || '').toLowerCase();
     const code = String(body.room || '').toUpperCase();
-    const client = clients.get(id);
+    if (rateLimited(req, 'join', 60, 60 * 1000)) {
+      json(res, 429, { error: '加入房间太频繁，请稍后再试' });
+      return true;
+    }
+    const client = authedClient(req, body, id);
     if (!client) {
-      json(res, 409, { error: '信令连接已断开，正在重连' });
+      json(res, clients.has(id) ? 403 : 409, {
+        error: clients.has(id) ? '会话校验失败，请重新连接' : '信令连接已断开，正在重连',
+      });
       return true;
     }
     try {
@@ -661,7 +698,7 @@ async function handleApi(req, res, url) {
     const body = await readBody(req);
     const id = String(body.id || '').toLowerCase();
     const code = String(body.room || '').toUpperCase();
-    const client = clients.get(id);
+    const client = authedClient(req, body, id);
     if (client) removeFromRoom(client, code);
     json(res, 200, { ok: true });
     return true;
@@ -670,9 +707,9 @@ async function handleApi(req, res, url) {
   if (pathname === '/api/profile' && req.method === 'POST') {
     const body = await readBody(req);
     const id = String(body.id || '').toLowerCase();
-    const client = clients.get(id);
+    const client = authedClient(req, body, id);
     if (!client) {
-      json(res, 404, { error: '连接不存在' });
+      json(res, 403, { error: '会话校验失败，请重新连接' });
       return true;
     }
     const profile = normalizeProfile(body.p);
@@ -693,9 +730,13 @@ async function handleApi(req, res, url) {
     const from = String(body.from || '').toLowerCase();
     const to = String(body.to || '').toLowerCase();
     const room = String(body.room || '').toUpperCase();
-    const fromClient = clients.get(from);
+    const fromClient = authedClient(req, body, from);
     const toClient = clients.get(to);
-    if (!fromClient || !toClient) {
+    if (!fromClient) {
+      json(res, 403, { error: '会话校验失败，请重新连接' });
+      return true;
+    }
+    if (!toClient) {
       json(res, 404, { error: '对端不在线' });
       return true;
     }
@@ -723,7 +764,7 @@ async function handleApi(req, res, url) {
     try {
       body = await readBody(req);
     } catch {}
-    if (body.id) dropClient(String(body.id).toLowerCase());
+    if (body.id && authedClient(req, body, String(body.id).toLowerCase())) dropClient(String(body.id).toLowerCase());
     json(res, 200, { ok: true });
     return true;
   }
@@ -797,6 +838,7 @@ async function handleEvents(req, res, url) {
 
   const client = {
     id,
+    token: crypto.randomBytes(24).toString('base64url'),
     profile,
     res,
     rooms: old?.rooms || new Set(),
@@ -808,9 +850,10 @@ async function handleEvents(req, res, url) {
 
   sseWrite(res, 'welcome', {
     id,
+    sessionToken: client.token,
     serverTime: Date.now(),
     rooms: roomsSnapshot,
-    protocol: 1,
+    protocol: 2,
   });
 
   const heartbeat = setInterval(() => {
@@ -832,6 +875,8 @@ async function handleEvents(req, res, url) {
 }
 
 /* ------------------------------ static ------------------------------ */
+
+const gzipCache = new Map();
 
 async function handleStatic(req, res, url) {
   let pathname = decodeURIComponent(url.pathname);
@@ -914,6 +959,24 @@ async function handleStatic(req, res, url) {
     if (req.method === 'HEAD') return res.end();
     const { createReadStream } = await import('node:fs');
     createReadStream(filePath, { start, end }).pipe(res);
+    return;
+  }
+
+  const compressible = /^(text\/|application\/(json|javascript|manifest\+json)|image\/svg)/.test(type);
+  if (compressible && info.size > 1024 && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+    const cacheKey = `${filePath}:${info.size}:${Math.round(info.mtimeMs)}`;
+    let gz = gzipCache.get(cacheKey);
+    if (!gz) {
+      gz = gzipSync(await readFile(filePath), { level: 6 });
+      if (gzipCache.size > 64) gzipCache.clear();
+      gzipCache.set(cacheKey, gz);
+    }
+    headers['Content-Encoding'] = 'gzip';
+    headers.Vary = 'Accept-Encoding';
+    headers['Content-Length'] = gz.length;
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') return res.end();
+    res.end(gz);
     return;
   }
 

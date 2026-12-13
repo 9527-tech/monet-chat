@@ -6,7 +6,7 @@ namespace MonetChat.Linux;
 /// <summary>libadwaita dialogs: join by code, create room, invite, settings.</summary>
 internal static class Dialogs
 {
-    private static readonly Regex CodeRx = new(@"[DG]-[A-Z0-9]{4}-[A-Z0-9]{4}", RegexOptions.IgnoreCase);
+    private static readonly Regex CodeRx = new(@"[DG]-[A-Z0-9]{4,6}-[A-Z0-9]{4,6}", RegexOptions.IgnoreCase);
 
     public static string JoinCodeFromArgs(string[] args)
     {
@@ -30,16 +30,43 @@ internal static class Dialogs
         var (dlg, box) = Message(parent, "加入对话", "输入邀请码，例如 D-7C7H-FM8D");
         var entry = Gtk.Entry.New(); entry.PlaceholderText = "D-XXXX-XXXX"; entry.SetHexpand(true);
         box.Append(entry);
-        dlg.AddResponse("join", "加入"); dlg.AddResponse("cancel", "取消");
+        dlg.AddResponse("join", "加入"); dlg.AddResponse("serverless", "无服务器模式"); dlg.AddResponse("cancel", "取消");
         dlg.SetDefaultResponse("join"); dlg.SetCloseResponse("cancel");
         dlg.SetResponseAppearance("join", Adw.ResponseAppearance.Suggested);
         dlg.OnResponse += (d, a) =>
         {
+            if (a.Response == "serverless") { ShowServerless(parent, m); return; }
             if (a.Response != "join") return;
             var code = CodeRx.Match(entry.GetText()).Value.ToUpperInvariant();
             if (code.Length == 0) { m.Toast = "邀请码格式不正确"; return; }
             _ = m.JoinRoomAsync(code);
         };
+        dlg.Present();
+    }
+
+    public static void ShowServerless(Gtk.Window parent, AppModel m)
+    {
+        var (dlg, box) = Message(parent, "无服务器模式",
+            "不用信令服务器：生成邀请码发给朋友，或粘贴朋友的邀请码生成应答码。");
+        var generated = Gtk.Entry.New(); generated.PlaceholderText = "发给对方的码"; generated.SetHexpand(true);
+        var input = Gtk.Entry.New(); input.PlaceholderText = "粘贴邀请码 / 应答码"; input.SetHexpand(true);
+        box.Append(generated);
+        box.Append(input);
+        void OnCode(string code) => GLib.Functions.IdleAdd(0, () => { generated.SetText(code); return false; });
+        var bOffer = Gtk.Button.NewWithLabel("生成邀请码"); bOffer.AddCssClass("suggested-action");
+        bOffer.OnClicked += (_, _) => m.ServerlessOffer(OnCode);
+        var bCopy = Gtk.Button.NewWithLabel("复制生成的码");
+        bCopy.OnClicked += (_, _) =>
+        {
+            try { Gdk.Display.GetDefault()!.GetClipboard().SetText(generated.GetText()); m.Toast = "已复制"; }
+            catch (Exception ex) { m.Toast = "复制失败：" + ex.Message; }
+        };
+        var bJoin = Gtk.Button.NewWithLabel("用邀请码生成应答码");
+        bJoin.OnClicked += (_, _) => m.ServerlessJoin(input.GetText(), OnCode);
+        var bAccept = Gtk.Button.NewWithLabel("粘贴应答码并连接");
+        bAccept.OnClicked += (_, _) => { m.ServerlessAcceptAnswer(input.GetText()); dlg.Close(); };
+        box.Append(bOffer); box.Append(bCopy); box.Append(bJoin); box.Append(bAccept);
+        dlg.AddResponse("close", "关闭"); dlg.SetDefaultResponse("close"); dlg.SetCloseResponse("close");
         dlg.Present();
     }
 

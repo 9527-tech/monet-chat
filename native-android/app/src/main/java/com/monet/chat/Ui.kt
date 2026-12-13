@@ -157,6 +157,7 @@ fun MonetApp(vm: AppViewModel = hiltViewModel(), initialRoom: String? = null) {
                 if (s.settingsOpen) SettingsOverlay(vm, s)
                 if (s.invite != null || s.inviteBusy || s.inviteError != null) InviteOverlay(vm, s)
                 if (s.joinOpen) JoinOverlay(vm, s)
+                if (s.serverlessOpen) ServerlessOverlay(vm, s)
             }
         }
     }
@@ -1452,7 +1453,92 @@ private fun JoinOverlay(vm: AppViewModel, s: AppUiState) {
                         shape = RoundedCornerShape(16.dp)
                     ) { Text("加入") }
                 }
+                OutlinedButton(
+                    onClick = { vm.openServerless() },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) { Text("无服务器模式（不用信令服务器）") }
                 TextButton(onClick = { vm.closeJoin() }, modifier = Modifier.padding(top = 6.dp)) { Text("取消") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ServerlessOverlay(vm: AppViewModel, s: AppUiState) {
+    var input by remember { mutableStateOf("") }
+    val cb = androidx.compose.ui.platform.LocalClipboardManager.current
+    BackHandler { vm.closeServerless() }
+    Box(
+        Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black.copy(alpha = .36f))
+            .clickable { vm.closeServerless() },
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.widthIn(max = 420.dp).padding(24.dp).clickable {}
+        ) {
+            Column(Modifier.padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("无服务器模式", style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    "不用信令服务器：生成邀请码发给朋友，或粘贴朋友的邀请码生成应答码",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(14.dp))
+                if (s.serverlessBusy) {
+                    CircularProgressIndicator(Modifier.size(28.dp))
+                    Spacer(Modifier.height(10.dp))
+                }
+                s.serverlessCode?.let { generated ->
+                    OutlinedTextField(
+                        value = generated,
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("发给对方的码") },
+                        maxLines = 4,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { cb.setText(AnnotatedString(generated)) },
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) { Text("复制") }
+                    Spacer(Modifier.height(10.dp))
+                }
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    label = { Text("粘贴邀请码 / 应答码") },
+                    maxLines = 4,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { vm.serverlessOffer() },
+                    enabled = !s.serverlessBusy,
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) { Text("生成邀请码") }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { vm.serverlessJoin(input) },
+                    enabled = !s.serverlessBusy && input.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) { Text("用邀请码生成应答码") }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { vm.serverlessAcceptAnswer(input) },
+                    enabled = input.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) { Text("粘贴应答码并连接") }
+                TextButton(onClick = { vm.closeServerless() }, modifier = Modifier.padding(top = 6.dp)) { Text("取消") }
             }
         }
     }

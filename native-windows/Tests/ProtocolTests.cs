@@ -75,6 +75,38 @@ public class ProtocolTests
     }
 
     [Fact]
+    public void Fs1EphemeralKeysAgreeAndDifferFromStatic()
+    {
+        var a = Load(Alice);
+        var b = Load(Bob);
+        using var ephA = MonetCrypto.CreateEphemeral();
+        using var ephB = MonetCrypto.CreateEphemeral();
+        var ab = MonetCrypto.DeriveEphemeralKey(a, b.Id, b.EcdhPub, ephA, ephB.Pub);
+        var ba = MonetCrypto.DeriveEphemeralKey(b, a.Id, a.EcdhPub, ephB, ephA.Pub);
+        Assert.Equal(ab, ba);
+        var staticKey = MonetCrypto.DeriveSessionKey(a, b.Id, b.EcdhPub);
+        Assert.NotEqual(staticKey, ab);
+        // A second connection derives a different key (forward secrecy).
+        using var ephA2 = MonetCrypto.CreateEphemeral();
+        using var ephB2 = MonetCrypto.CreateEphemeral();
+        var ab2 = MonetCrypto.DeriveEphemeralKey(a, b.Id, b.EcdhPub, ephA2, ephB2.Pub);
+        Assert.NotEqual(ab, ab2);
+    }
+
+    [Fact]
+    public void ServerlessCodecRoundTrip()
+    {
+        var a = Load(Alice);
+        using var doc = JsonDocument.Parse(a.PublicJson());
+        var code = ServerlessCodec.Encode("offer", "offer", "v=0\r\n" + new string('x', 500), doc.RootElement.Clone());
+        Assert.StartsWith("MONET1.", code);
+        var payload = ServerlessCodec.Decode(code);
+        Assert.Equal("offer", payload.GetProperty("kind").GetString());
+        Assert.Equal(a.Id, payload.GetProperty("profile").GetProperty("id").GetString());
+        Assert.ThrowsAny<Exception>(() => ServerlessCodec.Decode("hello"));
+    }
+
+    [Fact]
     public void NativeOpensWebCiphertext()
     {
         var key = Convert.FromHexString(Vectors.RootElement.GetProperty("keyAliceToBob").GetString()!);

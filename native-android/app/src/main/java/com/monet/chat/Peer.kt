@@ -117,6 +117,59 @@ class PeerManager(
 
     fun link(peerId: String): PeerLink? = links[peerId]
 
+    /* ------------------------- serverless mode ------------------------- */
+
+    private var pendingServerless: PeerLink? = null
+
+    /** Step 1 (initiator): generate an invite code to send out-of-band. */
+    fun createServerlessOffer(onCode: (String) -> Unit, onError: (String) -> Unit) {
+        runCatching {
+            val dummy = JSONObject().apply {
+                put("id", "serverless-pending")
+                put("name", "对方")
+                put("ecdhPub", "")
+            }
+            val link = PeerLink(dummy, "serverless")
+            link.serverless = true
+            link.serverlessCodeCallback = onCode
+            pendingServerless = link
+            link.startServerlessOffer()
+        }.onFailure { onError(it.message ?: "生成邀请码失败") }
+    }
+
+    /** Step 3 (initiator): accept the responder's answer code. */
+    fun acceptServerlessAnswer(code: String, onError: (String) -> Unit) {
+        runCatching {
+            val payload = ServerlessCodec.decode(code)
+            require(payload.optString("kind") == "answer") { "这不是应答码" }
+            val profile = payload.optJSONObject("profile") ?: error("应答码缺少身份资料")
+            require(MonetCrypto.verifyProfile(profile)) { "对端身份验证失败" }
+            val link = pendingServerless ?: error("请先生成邀请码")
+            pendingServerless = null
+            link.adoptPeer(profile)
+            links[link.peerId] = link
+            val sdp = payload.getJSONObject("sdp")
+            link.setRemote(sdp.getString("type"), sdp.getString("sdp"))
+        }.onFailure { onError(it.message ?: "应答码无效") }
+    }
+
+    /** Step 2 (responder): turn an invite code into an answer code. */
+    fun createServerlessAnswer(code: String, onCode: (String) -> Unit, onError: (String) -> Unit) {
+        runCatching {
+            val payload = ServerlessCodec.decode(code)
+            require(payload.optString("kind") == "offer") { "这不是发起方的邀请码" }
+            val profile = payload.optJSONObject("profile") ?: error("邀请码缺少身份资料")
+            require(MonetCrypto.verifyProfile(profile)) { "对端身份验证失败" }
+            val link = PeerLink(profile, "serverless")
+            link.serverless = true
+            link.serverlessCodeCallback = onCode
+            links[link.peerId] = link
+            link.startServerlessAnswer()
+            val sdp = payload.getJSONObject("sdp")
+            link.setRemote(sdp.getString("type"), sdp.getString("sdp"))
+        }.onFailure { onError(it.message ?: "邀请码无效") }
+    }
+
     /** Leave a room locally and tell the server; links that share no other room are dropped. */
     fun leaveRoom(code: String) {
         runCatching { signal.leaveRoom(code) }
@@ -147,10 +200,15 @@ class PeerManager(
 
     /** STUN + configured TURN, shared by data links and call media. */
     fun iceServers(): List<PeerConnection.IceServer> {
-        val ice = mutableListOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
-        )
+        // Domestic STUN first: Google STUN is unreliable from mainland China.
+        val ice = listOf(
+            "stun:stun.miwifi.com:3478",
+            "stun:stun.chat.bilibili.com:3478",
+            "stun:stun.douyucdn.cn:18000",
+            "stun:stun.cloudflare.com:3478",
+            "stun:stun.l.google.com:19302",
+            "stun:stun1.l.google.com:19302"
+        ).map { PeerConnection.IceServer.builder(it).createIceServer() }.toMutableList()
         turnUrl.split(',').map { it.trim() }.filter { it.isNotBlank() }.forEach { url ->
             ice += PeerConnection.IceServer.builder(url)
                 .setUsername(turnUser)
@@ -425,14 +483,52 @@ class PeerManager(
         factory.dispose()
     }
 
-    inner class PeerLink(private val peer: JSONObject, firstRoom: String) {
-        val peerId: String = peer.getString("id")
+    inner class PeerLink(private var peer: JSONObject, firstRoom: String) {
+        var peerId: String = peer.getString("id")
+            private set
+        var serverless: Boolean = false
+        var serverlessCodeCallback: ((String) -> Unit)? = null
+        private var serverlessCodeSent = false
+
+        fun adoptPeer(profile: JSONObject) {
+            peer = profile
+            peerId = profile.getString("id")
+            peerName = profile.optString("name", peerName)
+        }
+
+        fun startServerlessOffer() {
+            initiator = true
+            start()
+        }
+
+        fun startServerlessAnswer() {
+            initiator = false
+            start()
+        }
+
+        /** Emit the serverless code once ICE gathering completes (or on timeout). */
+        private fun emitServerlessCode(kind: String) {
+            if (serverlessCodeSent) return
+            val desc = pc?.localDescription ?: return
+            serverlessCodeSent = true
+            val code = ServerlessCodec.encode(
+                kind, desc.type.canonicalForm(), desc.description,
+                JSONObject(identity.publicJson())
+            )
+            mainHandler.post { serverlessCodeCallback?.invoke(code) }
+        }
+
+        private fun scheduleServerlessCode(kind: String) {
+            mainHandler.postDelayed({ emitServerlessCode(kind) }, 8000)
+        }
         val rooms = mutableSetOf(firstRoom)
         private var initiator = identity.id < peerId
         private var pc: PeerConnection? = null
         private var channel: DataChannel? = null
         private var fileChannel: DataChannel? = null
         private var key: ByteArray? = null
+        private var staticKey: ByteArray? = null
+        private var ephemeral: MonetCrypto.Ephemeral? = null
         private var remoteSet = false
         private val pendingCandidates = mutableListOf<IceCandidate>()
         private val queue = ArrayDeque<JSONObject>()
@@ -471,6 +567,7 @@ class PeerManager(
 
         /** Re-creates the transport after a failure while the peer is still in a known room. Keeps key/queue. */
         private fun scheduleReconnect(reason: String) {
+            if (serverless) return
             if (reconnectRunnable != null || closed) return
             if (links[peerId] !== this) return
             if (rooms.isEmpty()) return
@@ -535,9 +632,14 @@ class PeerManager(
                 }
             }
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
-            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) = Unit
+            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+                if (serverless && state == PeerConnection.IceGatheringState.COMPLETE) {
+                    emitServerlessCode(if (initiator) "offer" else "answer")
+                }
+            }
             override fun onIceCandidate(candidate: IceCandidate?) {
                 candidate ?: return
+                if (serverless) return
                 signal.sendSignal(peerId, rooms.first(), JSONObject().apply {
                     put("kind", "candidate")
                     put("candidate", JSONObject().apply {
@@ -586,8 +688,8 @@ class PeerManager(
 
         private fun onOpen() {
             Log.d("MonetPeer", "channel open peer=$peerId")
-            if (key == null) {
-                key = runCatching {
+            if (staticKey == null) {
+                staticKey = runCatching {
                     MonetCrypto.deriveSessionKey(
                         identity, peerId, peer.getString("ecdhPub")
                     )
@@ -596,11 +698,16 @@ class PeerManager(
                     return
                 }
             }
+            key = staticKey
+            // fs1: throwaway ECDH keypair; public half rides inside the
+            // static-key-encrypted hello (forward secrecy, see Crypto.kt).
+            ephemeral = runCatching { MonetCrypto.createEphemeral() }.getOrNull()
             sendJson(JSONObject().apply {
                 put("t", "hello")
                 put("profile", JSONObject(identity.publicJson()))
                 put("rooms", org.json.JSONArray(rooms.toList()))
-                put("caps", org.json.JSONArray(listOf("text", "file", "voice", "call", "reaction", "edit", "receipt")))
+                put("caps", org.json.JSONArray(listOf("text", "file", "voice", "call", "reaction", "edit", "receipt", "fs1")))
+                ephemeral?.let { put("eph", it.pub) }
                 put("ts", System.currentTimeMillis())
             }, force = true)
             Log.d("MonetPeer", "hello sent peer=$peerId")
@@ -616,8 +723,18 @@ class PeerManager(
                     if (bytes.size < 14) return
                     val iv = bytes.copyOfRange(1, 13)
                     val body = bytes.copyOfRange(13, bytes.size)
+                    if (key == null) {
+                        // Passive side: hello can arrive before our onOpen.
+                        staticKey = runCatching {
+                            MonetCrypto.deriveSessionKey(identity, peerId, peer.getString("ecdhPub"))
+                        }.getOrNull() ?: return
+                        key = staticKey
+                    }
                     val plain = runCatching {
-                        MonetCrypto.decrypt(key ?: return, iv, body)
+                        MonetCrypto.decrypt(key!!, iv, body)
+                    }.recoverCatching {
+                        // Frames sent before the fs1 switch use the static key.
+                        MonetCrypto.decrypt(staticKey ?: throw it, iv, body)
                     }.onFailure { Log.e("MonetPeer", "decrypt failed", it) }.getOrNull() ?: return
                     val obj = runCatching { JSONObject(String(plain, Charsets.UTF_8)) }.getOrNull() ?: return
                     if (obj.optString("t") == "file-start") {
@@ -663,6 +780,15 @@ class PeerManager(
                         if (profile.optString("ecdhPub") != peer.optString("ecdhPub")) {
                             onStatus("对端密钥与信令不一致")
                             return
+                        }
+                        val peerEph = obj.optString("eph")
+                        val myEph = ephemeral
+                        if (peerEph.isNotBlank() && myEph != null) {
+                            key = runCatching {
+                                MonetCrypto.deriveEphemeralKey(
+                                    identity, peerId, peer.getString("ecdhPub"), myEph, peerEph
+                                )
+                            }.getOrNull() ?: staticKey
                         }
                         peerName = profile.optString("name", peerName)
                         verifiedProfile = profile
@@ -713,7 +839,9 @@ class PeerManager(
                     val ct = bytes.copyOfRange(o + 12, bytes.size)
                     val t = incoming[tid] ?: return
                     if (index !in t.chunks.indices || t.chunks[index] != null) return
-                    val plain = runCatching { MonetCrypto.decrypt(key ?: return, iv, ct) }.getOrNull() ?: return
+                    val plain = runCatching { MonetCrypto.decrypt(key ?: return, iv, ct) }
+                        .recoverCatching { MonetCrypto.decrypt(staticKey ?: throw it, iv, ct) }
+                        .getOrNull() ?: return
                     t.chunks[index] = plain
                 }
             }
@@ -793,6 +921,10 @@ class PeerManager(
                 override fun onCreateSuccess(sdp: SessionDescription?) {
                     sdp ?: return
                     pc?.setLocalDescription(SimpleSdpObserver(), sdp)
+                    if (serverless) {
+                        scheduleServerlessCode("offer")
+                        return
+                    }
                     val sent = signal.sendSignal(peerId, rooms.first(), JSONObject().apply {
                         put("kind", "description")
                         put("description", JSONObject().apply {
@@ -840,6 +972,10 @@ class PeerManager(
                             override fun onCreateSuccess(answer: SessionDescription?) {
                                 answer ?: return
                                 target.setLocalDescription(SimpleSdpObserver(), answer)
+                                if (serverless) {
+                                    scheduleServerlessCode("answer")
+                                    return
+                                }
                                 signal.sendSignal(peerId, rooms.first(), JSONObject().apply {
                                     put("kind", "description")
                                     put("description", JSONObject().apply {
@@ -867,6 +1003,9 @@ class PeerManager(
         fun close() {
             closed = true
             ready = false
+            key = null
+            staticKey = null
+            ephemeral = null
             reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
             reconnectRunnable = null
             channel?.close()

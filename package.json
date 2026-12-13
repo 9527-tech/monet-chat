@@ -30,7 +30,8 @@
     "test:a11y": "node scripts/a11y-audit.mjs",
     "test:stress": "node scripts/e2e-stress.mjs 5000",
     "test:native": "dotnet test native-windows/Tests/MonetChat.Tests.csproj --nologo",
-    "icons": "node scripts/collect-icons.mjs && node scripts/fetch-icon-font.mjs"
+    "icons": "node scripts/collect-icons.mjs && node scripts/fetch-icon-font.mjs",
+    "test:unit": "node scripts/check-optimization.mjs"
   },
   "keywords": [
     "p2p",
@@ -55,6 +56,8 @@
       "electron/**/*",
       "server.mjs",
       "index.html",
+      "netcheck.html",
+      "serverless.html",
       "app.css",
       "app.js",
       "manifest.webmanifest",
