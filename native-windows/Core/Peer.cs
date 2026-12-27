@@ -284,7 +284,7 @@ public sealed class PeerLink
         if (desc == null) return;
         _serverlessCodeSent = true;
         var profile = JsonSerializer.Deserialize<JsonElement>(_identity.PublicJson());
-        var code = ServerlessCodec.Encode(kind, desc.type.ToString(), desc.sdp, profile);
+        var code = ServerlessCodec.Encode(kind, desc.type.ToString(), desc.sdp.ToString(), profile);
         ServerlessCodeCallback?.Invoke(code);
     }
 
