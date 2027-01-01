@@ -4,9 +4,13 @@ const te = new TextEncoder();
 const td = new TextDecoder();
 
 export function bytesToB64url(bytes) {
-  let bin = '';
   const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
+  let bin = '';
+  // Chunked conversion: per-byte concatenation is quadratic-ish on the
+  // large payloads this sees (avatars, thumbnails).
+  for (let i = 0; i < arr.length; i += 0x8000) {
+    bin += String.fromCharCode(...arr.subarray(i, i + 0x8000));
+  }
   return btoa(bin).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 }
 
@@ -247,6 +251,78 @@ export async function encryptJSON(key, obj) {
 export async function decryptJSON(key, iv, ciphertext) {
   const bytes = await decryptBytes(key, iv, ciphertext);
   return JSON.parse(td.decode(bytes));
+}
+
+/* ------------------------------------------------------------------ */
+/* ephemeral session keys (forward secrecy, protocol "fs1")            */
+/*                                                                     */
+/* The static ECDH key above authenticates the peer but never changes, */
+/* so a leaked identity key would decrypt every recorded session.     */
+/* With fs1 each connection generates a throwaway ECDH keypair and    */
+/* exchanges the public half inside the (static-key-encrypted,         */
+/* identity-verified) hello. The traffic key mixes both shared        */
+/* secrets, so later compromise of the identity key cannot recover     */
+/* past session keys. Peers without fs1 keep using the static key.     */
+/* ------------------------------------------------------------------ */
+
+export async function createEphemeral() {
+  const kp = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    ['deriveBits'],
+  );
+  const pubRaw = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
+  return { privateKey: kp.privateKey, pub: bytesToB64url(pubRaw) };
+}
+
+export async function deriveEphemeralKey(identity, peer, ephemeral, peerEphPub) {
+  const peerEphKey = await crypto.subtle.importKey(
+    'raw',
+    b64urlToBytes(peerEphPub),
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    [],
+  );
+  const ephShared = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: 'ECDH', public: peerEphKey },
+    ephemeral.privateKey,
+    256,
+  ));
+  const staticPrivate = await crypto.subtle.importKey(
+    'jwk',
+    identity.ecdhPrivateJwk,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    ['deriveBits'],
+  );
+  const peerStaticKey = await crypto.subtle.importKey(
+    'raw',
+    b64urlToBytes(peer.ecdhPub),
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    [],
+  );
+  const staticShared = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: 'ECDH', public: peerStaticKey },
+    staticPrivate,
+    256,
+  ));
+  const pair = [identity.id, peer.id].sort().join('|');
+  const ephPair = [ephemeral.pub, peerEphPub].sort().join('|');
+  const ikm = concatBytes(ephShared, staticShared);
+  const hkdfKey = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: te.encode(`monet-chat/salt/fs1|${pair}|${ephPair}`),
+      info: te.encode(`monet-chat/e2ee/fs1|aes-256-gcm|${pair}`),
+    },
+    hkdfKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
 }
 
 export function concatBytes(...arrays) {

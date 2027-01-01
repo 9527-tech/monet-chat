@@ -69,7 +69,7 @@ import com.journeyapps.barcodescanner.BarcodeView
 import com.journeyapps.barcodescanner.DefaultDecoderFactory
 
 /** Regex of an invite code as produced by the server: D-XXXX-XXXX or G-XXXX-XXXX. */
-private val INVITE_RE = Regex("[DG]-[A-Z0-9]{4}-[A-Z0-9]{4}")
+private val INVITE_RE = Regex("[DG]-[A-Z0-9]{4,6}-[A-Z0-9]{4,6}")
 
 /**
  * Extract an invite code from arbitrary scanned text (a bare code or a join link).

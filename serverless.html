@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monet Chat 无服务器模式（原型）</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px auto; max-width: 720px; padding: 0 16px; line-height: 1.6; }
+  h1 { font-size: 20px; }
+  textarea { width: 100%; height: 90px; box-sizing: border-box; font-size: 12px; }
+  button { padding: 9px 18px; font-size: 14px; border-radius: 999px; border: 0; background: #6750a4; color: #fff; cursor: pointer; margin: 6px 6px 6px 0; }
+  #log { border: 1px solid #ddd; border-radius: 12px; padding: 12px; min-height: 120px; white-space: pre-wrap; font-size: 14px; }
+  .note { color: #555; font-size: 14px; }
+</style>
+</head>
+<body>
+<h1>无服务器模式（原型）</h1>
+<p class="note">完全不需要信令服务器：把邀请码通过任何已有渠道（微信、QQ、扫码、文件）发给对方，对方粘贴后把应答码发回，粘贴应答码即可直连。消息走 WebRTC DataChannel 点对点传输。</p>
+
+<h3>我是发起方</h3>
+<button id="offer">1. 生成邀请码</button>
+<textarea id="offerCode" placeholder="邀请码会生成在这里，复制发给对方"></textarea>
+<textarea id="answerIn" placeholder="把对方发回的应答码粘贴到这里"></textarea>
+<button id="accept">2. 用应答码连接</button>
+
+<h3>我是应答方</h3>
+<textarea id="offerIn" placeholder="把对方的邀请码粘贴到这里"></textarea>
+<button id="answer">1. 生成应答码</button>
+<textarea id="answerCode" placeholder="应答码会生成在这里，复制发回给对方"></textarea>
+
+<h3>消息</h3>
+<div id="log"></div>
+<p>
+  <input id="msg" placeholder="输入消息" style="width:70%;padding:9px">
+  <button id="send">发送</button>
+</p>
+
+<script type="module">
+import { createServerlessOffer, createServerlessAnswer, acceptServerlessAnswer } from './src/serverless.js';
+
+const log = (text) => {
+  document.getElementById('log').textContent += text + '\n';
+};
+let channel = null;
+function wire(ch) {
+  channel = ch;
+  ch.onopen = () => log('✅ 已直连（无服务器）');
+  ch.onmessage = (ev) => log('对方：' + ev.data);
+  ch.onclose = () => log('连接已关闭');
+}
+
+let pendingPc = null;
+document.getElementById('offer').onclick = async () => {
+  const { pc, channel: ch, code } = await createServerlessOffer();
+  pendingPc = pc;
+  wire(ch);
+  document.getElementById('offerCode').value = code;
+  log(`邀请码已生成（${code.length} 字符），发给对方吧`);
+};
+document.getElementById('accept').onclick = async () => {
+  if (!pendingPc) return log('先生成邀请码');
+  await acceptServerlessAnswer(pendingPc, document.getElementById('answerIn').value);
+  log('应答码已接受，正在直连…');
+};
+document.getElementById('answer').onclick = async () => {
+  const { channel: chPromise, code } = await createServerlessAnswer(
+    document.getElementById('offerIn').value,
+  );
+  chPromise.then(wire);
+  document.getElementById('answerCode').value = code;
+  log(`应答码已生成（${code.length} 字符），发回给对方吧`);
+};
+document.getElementById('send').onclick = () => {
+  const input = document.getElementById('msg');
+  if (!channel || channel.readyState !== 'open') return log('尚未连接');
+  channel.send(input.value);
+  log('我：' + input.value);
+  input.value = '';
+};
+</script>
+</body>
+</html>

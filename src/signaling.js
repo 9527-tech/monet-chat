@@ -33,6 +33,7 @@ export class SignalClient extends EventTarget {
     this.rooms = new Set();
     this.welcomeCount = 0;
     this.lastError = null;
+    this.sessionToken = null;
     this._connectPromise = null;
     this._resolveConnect = null;
     this._rejectConnect = null;
@@ -71,6 +72,7 @@ export class SignalClient extends EventTarget {
 
     const dispatch = (event, data) => {
       if (event === 'welcome') {
+        this.sessionToken = data.sessionToken || this.sessionToken;
         this.connected = true;
         this.lastError = null;
         this.welcomeCount++;
@@ -144,6 +146,7 @@ export class SignalClient extends EventTarget {
     const es = this.es;
     es.addEventListener('welcome', (ev) => {
       const data = JSON.parse(ev.data);
+      this.sessionToken = data.sessionToken || this.sessionToken;
       this.connected = true;
       this.lastError = null;
       this.welcomeCount++;
@@ -208,7 +211,10 @@ export class SignalClient extends EventTarget {
     try {
       const res = await fetch(new URL(path, this.base), {
         method,
-        headers: body ? { 'content-type': 'application/json' } : undefined,
+        headers: {
+          ...(body ? { 'content-type': 'application/json' } : {}),
+          ...(this.sessionToken ? { 'x-monet-session': this.sessionToken } : {}),
+        },
         body: body ? JSON.stringify(body) : undefined,
         signal: ctrl.signal,
         cache: 'no-store',
@@ -279,7 +285,7 @@ export class SignalClient extends EventTarget {
 
   leaveBeacon() {
     if (!this.profile) return;
-    const body = JSON.stringify({ id: this.profile.id });
+    const body = JSON.stringify({ id: this.profile.id, token: this.sessionToken });
     try {
       navigator.sendBeacon(new URL('/api/disconnect', this.base), new Blob([body], { type: 'application/json' }));
     } catch {}

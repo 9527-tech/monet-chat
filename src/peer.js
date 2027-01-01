@@ -2,6 +2,8 @@
 
 import {
   deriveSessionKey,
+  createEphemeral,
+  deriveEphemeralKey,
   encryptBytes,
   decryptBytes,
   encryptJSON,
@@ -33,6 +35,12 @@ function readU32(b, o) {
 
 export function defaultIceServers(settings = {}) {
   const servers = [
+    // Domestic STUN first: Google STUN is unreliable/unreachable from
+    // mainland China, while these public endpoints answer there.
+    { urls: 'stun:stun.miwifi.com:3478' },
+    { urls: 'stun:stun.chat.bilibili.com:3478' },
+    { urls: 'stun:stun.douyucdn.cn:18000' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     // Public relay for calls across carrier-grade NAT (mobile networks).
@@ -61,6 +69,8 @@ class PeerLink {
     this.data = null;
     this.file = null;
     this.key = null;
+    this.staticKey = null;
+    this.ephemeral = null;
     this.state = 'idle';
     this.ready = false;
     this.initiator = false;
@@ -136,6 +146,25 @@ class PeerLink {
     return [...this.rooms][0] || '';
   }
 
+  /** Adopt a PeerConnection negotiated out-of-band (serverless mode). */
+  attachExternal(pc, channels = []) {
+    this.pc = pc;
+    this.setState('connecting');
+    pc.onconnectionstatechange = () => {
+      const state = pc.connectionState;
+      if (state === 'connected') this.setState('connected');
+      else if (state === 'failed' || state === 'closed') {
+        this.ready = false;
+        this.setState('offline');
+        this.manager.emit('peer-offline', { peerId: this.peer.id, peer: this.peer });
+      }
+    };
+    pc.ondatachannel = (ev) => this.attachChannel(ev.channel);
+    for (const channel of channels) {
+      if (channel) this.attachChannel(channel);
+    }
+  }
+
   attachChannel(channel) {
     const kind = channel.label === 'monet-file' ? 'file' : 'data';
     channel.binaryType = 'arraybuffer';
@@ -147,6 +176,10 @@ class PeerLink {
         this.onChannelsOpen();
       }
     };
+    if (channel.readyState === 'open'
+      && this.data?.readyState === 'open' && this.file?.readyState === 'open') {
+      this.onChannelsOpen();
+    }
     channel.onclose = () => {
       if (this.closed) return;
       this.ready = false;
@@ -174,12 +207,18 @@ class PeerLink {
     if (this.channelsOpen) return;
     this.channelsOpen = true;
     try {
-      this.key = await deriveSessionKey(this.manager.identity, this.peer);
+      this.staticKey = await deriveSessionKey(this.manager.identity, this.peer);
+      this.key = this.staticKey;
+      // fs1: throwaway ECDH keypair for this connection (forward secrecy).
+      // The public half rides inside the static-key-encrypted hello, so it
+      // inherits the identity authentication of that channel.
+      this.ephemeral = await createEphemeral().catch(() => null);
       const hello = {
         t: 'hello',
         profile: publicProfile(this.manager.identity, { includeAvatar: true }),
         rooms: [...this.rooms],
-        caps: ['text', 'file', 'voice', 'call', 'reaction', 'edit', 'receipt'],
+        caps: ['text', 'file', 'voice', 'call', 'reaction', 'edit', 'receipt', 'fs1'],
+        eph: this.ephemeral?.pub || null,
         ts: Date.now(),
       };
       await this.sendJSON(hello, { noQueue: true });
@@ -196,8 +235,18 @@ class PeerLink {
     if (bytes[0] !== FRAME_JSON) return;
     const iv = bytes.slice(1, 13);
     const ct = bytes.slice(13);
-    if (!this.key) this.key = await deriveSessionKey(this.manager.identity, this.peer);
-    const data = await decryptJSON(this.key, iv, ct);
+    if (!this.key) {
+      this.staticKey = await deriveSessionKey(this.manager.identity, this.peer);
+      this.key = this.staticKey;
+    }
+    let data;
+    try {
+      data = await decryptJSON(this.key, iv, ct);
+    } catch (err) {
+      // Frames sent before the fs1 switch still use the static key.
+      if (!this.staticKey || this.staticKey === this.key) throw err;
+      data = await decryptJSON(this.staticKey, iv, ct);
+    }
 
     if (data.t === 'hello') {
       await this.onHello(data);
@@ -246,6 +295,15 @@ class PeerLink {
       this.manager.emit('peer-error', { peerId: this.peer.id, message: '对端加密密钥发生变化' });
       return;
     }
+    if (data.eph && this.ephemeral) {
+      try {
+        this.key = await deriveEphemeralKey(
+          this.manager.identity, this.peer, this.ephemeral, data.eph,
+        );
+      } catch {
+        this.key = this.staticKey;
+      }
+    }
     this.helloVerified = true;
     this.peer = { ...this.peer, ...data.profile, avatar: data.profile.avatar || this.peer.avatar || null };
     this.ready = true;
@@ -259,7 +317,10 @@ class PeerLink {
   }
 
   async sendJSON(obj, { noQueue = false, channel = this.data } = {}) {
-    if (!this.key) this.key = await deriveSessionKey(this.manager.identity, this.peer);
+    if (!this.key) {
+      this.staticKey = await deriveSessionKey(this.manager.identity, this.peer);
+      this.key = this.staticKey;
+    }
     if (!channel || channel.readyState !== 'open') {
       // Typing is ephemeral: never let it survive a network change in the queue.
       if (!noQueue && obj.t !== 'typing') this.enqueue(obj);
@@ -373,8 +434,17 @@ class PeerLink {
     const ct = bytes.slice(o);
     const transfer = this.transfers.get(tid);
     if (!transfer || transfer.direction !== 'in') return;
-    if (!this.key) this.key = await deriveSessionKey(this.manager.identity, this.peer);
-    const plain = await decryptBytes(this.key, iv, ct);
+    if (!this.key) {
+      this.staticKey = await deriveSessionKey(this.manager.identity, this.peer);
+      this.key = this.staticKey;
+    }
+    let plain;
+    try {
+      plain = await decryptBytes(this.key, iv, ct);
+    } catch (err) {
+      if (!this.staticKey || this.staticKey === this.key) throw err;
+      plain = await decryptBytes(this.staticKey, iv, ct);
+    }
     if (transfer.chunks[index]) return;
     transfer.chunks[index] = plain;
     transfer.received++;
@@ -432,6 +502,9 @@ class PeerLink {
     this.ready = false;
     this.initiator = false;
     this.pendingCandidates = [];
+    this.key = null;
+    this.staticKey = null;
+    this.ephemeral = null;
     this.transfers.clear();
     clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => {
@@ -666,6 +739,25 @@ export class PeerManager extends EventTarget {
     } else if (data.kind === 'candidate') {
       link.addCandidate(data.candidate);
     }
+  }
+
+  /**
+   * Register a serverless (out-of-band negotiated) connection as a normal
+   * peer link, so messaging/files/calls/fs1 all work unchanged.
+   */
+  async connectServerless(profile, pc, channels = []) {
+    const res = await verifyProfile(profile || {});
+    if (!res.ok) throw new Error(`对端身份验证失败：${res.reason}`);
+    if (profile.id === this.identity.id) throw new Error('不能和自己建立会话');
+    const existing = this.links.get(profile.id);
+    if (existing) {
+      existing.dispose(false);
+      this.links.delete(profile.id);
+    }
+    const link = new PeerLink(this, profile, 'serverless');
+    this.links.set(profile.id, link);
+    link.attachExternal(pc, channels);
+    return link;
   }
 
   closePeer(peerId) {

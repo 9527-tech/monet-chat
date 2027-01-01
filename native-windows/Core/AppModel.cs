@@ -170,9 +170,32 @@ public sealed class AppModel
         catch (Exception ex) { Toast = $"创建失败：{ex.Message}"; }
     }
 
+    /* ------------------------- serverless mode ------------------------- */
+
+    public void ServerlessOffer(Action<string> onCode)
+    {
+        _ = ConnectAsync();
+        if (Peers == null) { Toast = "网络尚未就绪"; return; }
+        Peers.CreateServerlessOffer(onCode, err => Post(() => Toast = err));
+    }
+
+    public void ServerlessAcceptAnswer(string code)
+    {
+        if (Peers == null) { Toast = "请先生成邀请码"; return; }
+        Peers.AcceptServerlessAnswer(code.Trim(), err => Post(() => Toast = err));
+        Toast = "无服务器直连建立中";
+    }
+
+    public void ServerlessJoin(string code, Action<string> onCode)
+    {
+        _ = ConnectAsync();
+        if (Peers == null) { Toast = "网络尚未就绪"; return; }
+        Peers.CreateServerlessAnswer(code.Trim(), onCode, err => Post(() => Toast = err));
+    }
+
     public string InviteCodeFrom(string text)
     {
-        var m = Regex.Match(text ?? "", @"[DG]-[A-Z0-9]{4}-[A-Z0-9]{4}", RegexOptions.IgnoreCase);
+        var m = Regex.Match(text ?? "", @"[DG]-[A-Z0-9]{4,6}-[A-Z0-9]{4,6}", RegexOptions.IgnoreCase);
         return m.Success ? m.Value.ToUpperInvariant() : "";
     }
 

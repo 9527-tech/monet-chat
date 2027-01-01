@@ -47,6 +47,9 @@ data class AppUiState(
     val inviteError: String? = null,
     val joinOpen: Boolean = false,
     val joinBusy: Boolean = false,
+    val serverlessOpen: Boolean = false,
+    val serverlessCode: String? = null,
+    val serverlessBusy: Boolean = false,
     val serverUrl: String = DEFAULT_SERVER,
     val turnUrl: String = "",
     val turnUser: String = "",
@@ -878,7 +881,7 @@ class AppViewModel @Inject constructor(
                     )
                 ).room ?: throw IllegalStateException("服务器未返回房间")
                 val code = created.code
-                if (!Regex("[DG]-[A-Z0-9]{4}-[A-Z0-9]{4}").matches(code)) {
+                if (!Regex("[DG]-[A-Z0-9]{4,6}-[A-Z0-9]{4,6}").matches(code)) {
                     throw IllegalStateException("邀请码解析失败")
                 }
                 Invite(code = code, link = "$base/?join=$code", server = base)
@@ -1529,6 +1532,85 @@ class AppViewModel @Inject constructor(
         }
     }
 
+    fun openServerless() {
+        state = state.copy(serverlessOpen = true, serverlessCode = null, serverlessBusy = false, joinOpen = false)
+    }
+
+    fun closeServerless() {
+        state = state.copy(serverlessOpen = false, serverlessBusy = false)
+    }
+
+    private fun ensurePeers(onReady: (PeerManager) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (peers == null) {
+                val identity = state.identity
+                if (identity == null) {
+                    withContext(Dispatchers.Main) { state = state.copy(toast = "请先创建身份", serverlessBusy = false) }
+                    return@launch
+                }
+                launchNetwork(identity, state.serverUrl)
+                var waits = 0
+                while (peers == null && waits++ < 100) Thread.sleep(100)
+            }
+            val pm = peers
+            if (pm == null) {
+                withContext(Dispatchers.Main) { state = state.copy(toast = "网络尚未就绪", serverlessBusy = false) }
+            } else {
+                onReady(pm)
+            }
+        }
+    }
+
+    fun serverlessOffer() {
+        state = state.copy(serverlessBusy = true, serverlessCode = null)
+        ensurePeers { pm ->
+            pm.createServerlessOffer(
+                onCode = { code ->
+                    viewModelScope.launch(Dispatchers.Main) {
+                        state = state.copy(serverlessCode = code, serverlessBusy = false)
+                    }
+                },
+                onError = { err ->
+                    viewModelScope.launch(Dispatchers.Main) {
+                        state = state.copy(toast = err, serverlessBusy = false)
+                    }
+                }
+            )
+        }
+    }
+
+    fun serverlessAcceptAnswer(code: String) {
+        if (code.isBlank()) return
+        ensurePeers { pm ->
+            pm.acceptServerlessAnswer(code.trim()) { err ->
+                viewModelScope.launch(Dispatchers.Main) { state = state.copy(toast = err) }
+            }
+            viewModelScope.launch(Dispatchers.Main) {
+                state = state.copy(serverlessOpen = false, toast = "无服务器直连建立中")
+            }
+        }
+    }
+
+    fun serverlessJoin(code: String) {
+        if (code.isBlank()) return
+        state = state.copy(serverlessBusy = true, serverlessCode = null)
+        ensurePeers { pm ->
+            pm.createServerlessAnswer(
+                code.trim(),
+                onCode = { answer ->
+                    viewModelScope.launch(Dispatchers.Main) {
+                        state = state.copy(serverlessCode = answer, serverlessBusy = false)
+                    }
+                },
+                onError = { err ->
+                    viewModelScope.launch(Dispatchers.Main) {
+                        state = state.copy(toast = err, serverlessBusy = false)
+                    }
+                }
+            )
+        }
+    }
+
     fun openJoin() {
         state = state.copy(joinOpen = true, joinBusy = false)
     }
@@ -1539,7 +1621,7 @@ class AppViewModel @Inject constructor(
 
     fun joinInvite(codeRaw: String) {
         val code = codeRaw.trim().uppercase()
-        if (!Regex("[DG]-[A-Z0-9]{4}-[A-Z0-9]{4}").matches(code)) {
+        if (!Regex("[DG]-[A-Z0-9]{4,6}-[A-Z0-9]{4,6}").matches(code)) {
             state = state.copy(toast = "邀请码格式不对")
             return
         }

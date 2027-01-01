@@ -57,16 +57,55 @@ object MonetCrypto {
         }.getOrDefault(false)
     }
 
-    fun deriveSessionKey(identity: Identity, peerId: String, peerEcdhPub: String): ByteArray {
-        val peerPublic = publicKey(base64UrlDecode(peerEcdhPub))
+    private fun sharedSecret(privateKey: PrivateKey, peerPubB64: String): ByteArray {
         val agreement = KeyAgreement.getInstance("ECDH")
-        agreement.init(identity.ecdhPrivate)
-        agreement.doPhase(peerPublic, true)
-        val shared = agreement.generateSecret()
+        agreement.init(privateKey)
+        agreement.doPhase(publicKey(base64UrlDecode(peerPubB64)), true)
+        return agreement.generateSecret()
+    }
+
+    fun deriveSessionKey(identity: Identity, peerId: String, peerEcdhPub: String): ByteArray {
+        val shared = sharedSecret(identity.ecdhPrivate, peerEcdhPub)
         val ids = listOf(identity.id, peerId).sorted()
         val salt = "monet-chat/salt/v1|${ids.joinToString("|")}".toByteArray(Charsets.UTF_8)
         val info = "monet-chat/e2ee/v1|aes-256-gcm|${ids.joinToString("|")}".toByteArray(Charsets.UTF_8)
         return hkdf(shared, salt, info, 32)
+    }
+
+    /** Throwaway ECDH keypair for one connection (fs1 forward secrecy). */
+    class Ephemeral(val privateKey: PrivateKey, val pub: String)
+
+    fun createEphemeral(): Ephemeral {
+        val kp = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+        val w = (kp.public as java.security.interfaces.ECPublicKey).w
+        fun coord(v: BigInteger): ByteArray {
+            val raw = v.toByteArray()
+            return if (raw.size >= 32) raw.copyOfRange(raw.size - 32, raw.size)
+            else ByteArray(32 - raw.size) + raw
+        }
+        val point = byteArrayOf(4) + coord(w.affineX) + coord(w.affineY)
+        return Ephemeral(kp.private, base64Url(point))
+    }
+
+    /**
+     * fs1 traffic key: HKDF over ephemeral||static shared secrets.
+     * Must match src/crypto.js deriveEphemeralKey byte for byte.
+     */
+    fun deriveEphemeralKey(
+        identity: Identity, peerId: String, peerEcdhPub: String,
+        ephemeral: Ephemeral, peerEphPub: String
+    ): ByteArray {
+        val ikm = sharedSecret(ephemeral.privateKey, peerEphPub) +
+            sharedSecret(identity.ecdhPrivate, peerEcdhPub)
+        val ids = listOf(identity.id, peerId).sorted()
+        val ephs = listOf(ephemeral.pub, peerEphPub).sorted()
+        val salt = "monet-chat/salt/fs1|${ids.joinToString("|")}|${ephs.joinToString("|")}"
+            .toByteArray(Charsets.UTF_8)
+        val info = "monet-chat/e2ee/fs1|aes-256-gcm|${ids.joinToString("|")}"
+            .toByteArray(Charsets.UTF_8)
+        return hkdf(ikm, salt, info, 32)
     }
 
     fun encrypt(key: ByteArray, plain: ByteArray): Pair<ByteArray, ByteArray> {

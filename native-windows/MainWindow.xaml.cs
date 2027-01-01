@@ -242,8 +242,56 @@ public sealed partial class MainWindow : Window
                 CloseOverlay();
                 _ = _model.JoinRoomAsync(c);
             }));
-            panel.Children.Add(code); panel.Children.Add(hint); panel.Children.Add(row);
+            var serverless = MakeButton("无服务器模式", false, ShowServerlessCard);
+            panel.Children.Add(code); panel.Children.Add(hint); panel.Children.Add(serverless); panel.Children.Add(row);
             code.KeyDown += (_, e) => { if (e.Key == Windows.System.VirtualKey.Enter) { e.Handled = true; row.Children[1].Focus(FocusState.Programmatic); } };
+            return panel;
+        });
+    }
+
+    private void ShowServerlessCard()
+    {
+        ShowCard("无服务器模式", () =>
+        {
+            var panel = new StackPanel { Spacing = 10 };
+            panel.Children.Add(new TextBlock
+            {
+                Text = "不用信令服务器：生成邀请码发给朋友，或粘贴朋友的邀请码生成应答码。",
+                TextWrapping = TextWrapping.Wrap
+            });
+            var generated = new TextBox
+            {
+                Header = "发给对方的码", IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
+                AcceptsReturn = true, Height = 90
+            };
+            var input = new TextBox
+            {
+                Header = "粘贴邀请码 / 应答码", TextWrapping = TextWrapping.Wrap,
+                AcceptsReturn = true, Height = 90
+            };
+            void OnCode(string code) => DispatcherQueue.TryEnqueue(() => generated.Text = code);
+            panel.Children.Add(generated);
+            panel.Children.Add(input);
+            var row1 = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            row1.Children.Add(MakeButton("生成邀请码", true, () => _model.ServerlessOffer(OnCode)));
+            row1.Children.Add(MakeButton("复制", false, () =>
+            {
+                var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+                pkg.SetText(generated.Text);
+                Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+            }));
+            panel.Children.Add(row1);
+            var row2 = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            row2.Children.Add(MakeButton("用邀请码生成应答码", false, () => _model.ServerlessJoin(input.Text, OnCode)));
+            row2.Children.Add(MakeButton("粘贴应答码并连接", false, () =>
+            {
+                _model.ServerlessAcceptAnswer(input.Text);
+                CloseOverlay();
+            }));
+            panel.Children.Add(row2);
+            var row3 = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
+            row3.Children.Add(MakeButton("关闭", false, CloseOverlay));
+            panel.Children.Add(row3);
             return panel;
         });
     }
